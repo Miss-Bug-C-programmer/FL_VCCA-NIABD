@@ -11,7 +11,7 @@ from defense import DefenseResult, TeacherDefenseRecord
 from numeric_integrity import require_finite_tensor
 
 
-NIABD_ALGORITHM_VERSION = "niabd-v13-score-corroborated-recovery"
+NIABD_ALGORITHM_VERSION = "niabd-v14-coordinate-corroborated-recovery"
 RESULT_SCHEMA_VERSION = "fedagg-results-v3"
 _ROBUST_MAD_SCALE = 1.4826
 
@@ -776,6 +776,69 @@ class NeuroInspiredAdaptiveBackdoorDefense:
             )
         return reference, float(alpha)
 
+    def _recovery_corroboration(
+        self,
+        center: torch.Tensor,
+        student: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, float]:
+        """Bound recovery drift by independent per-coordinate student evidence.
+
+        A single dot product over the complete proxy response lets broad benign
+        agreement hide an unsupported movement on a small proxy/class region.
+        Recovery instead keeps only coordinates where the teacher center and
+        pre-distillation student move in the same direction from trusted
+        memory.  The accepted movement cannot exceed the student's observed
+        movement, so the recovery write cannot use the student merely as a
+        scalar authorization for a larger teacher shift.
+        """
+
+        assert self._trusted_mean is not None and self._trusted_variance is not None
+        if student.shape != center.shape:
+            raise ValueError("NIABD recovery center and student must share one shape.")
+        std = torch.sqrt(self._trusted_variance).clamp_min(
+            float(self.config.minimum_standard_deviation)
+        )
+        center_response = (
+            (center - self._trusted_mean) / (std + self.config.epsilon)
+        )
+        student_response = (
+            (student - self._trusted_mean) / (std + self.config.epsilon)
+        )
+        coordinate_support = (
+            (center_response * student_response > 0.0)
+            & (
+                student_response.abs()
+                >= float(self.config.teacher_score_effective_floor)
+            )
+        )
+        bounded_response = torch.sign(center_response) * torch.minimum(
+            center_response.abs(),
+            student_response.abs(),
+        )
+        bounded_response = torch.where(
+            coordinate_support,
+            bounded_response,
+            torch.zeros_like(bounded_response),
+        )
+        corroborated_center = self._trusted_mean + bounded_response * std
+        drift_mass = center_response.abs().sum()
+        if float(drift_mass.item()) <= float(self.config.epsilon):
+            support_fraction = 1.0
+        else:
+            support_fraction = float(
+                (
+                    center_response.abs()
+                    * coordinate_support.to(dtype=center_response.dtype)
+                ).sum().item()
+                / float(drift_mass.item())
+            )
+        require_finite_tensor(
+            corroborated_center,
+            phase="niabd",
+            metric="recovery_corroborated_center",
+        )
+        return corroborated_center, coordinate_support, support_fraction
+
     def _update_memory(
         self,
         stacked: torch.Tensor,
@@ -792,30 +855,21 @@ class NeuroInspiredAdaptiveBackdoorDefense:
             min=self._trusted_mean - float(self.config.memory_clip_z) * std,
             max=self._trusted_mean + float(self.config.memory_clip_z) * std,
         )
+        recovery_coordinate_support: Optional[torch.Tensor] = None
         if self._phase == self.RECOVERY:
             if student is None:
                 return False
             # A compact teacher cohort alone cannot authorize trusted-memory
-            # drift: the same cohort may contain coordinated, clean-proxy
-            # responses.  The student is expected to lag the teachers, so
-            # requiring it to cross the midpoint between historical memory and
-            # the new center makes recovery self-locking.  Instead, require its
-            # full standardized response to move in the same direction as the
-            # robust center.  Directional support allows a lagging student to
-            # authorize a small update without requiring it to have already
-            # crossed an arbitrary fraction of the teacher drift.  The update
-            # below remains clipped and uses the lower RECOVERY learning rate.
-            center_memory_response = (
-                (center - self._trusted_mean) / (std + self.config.epsilon)
-            ).reshape(-1)
-            student_memory_response = (
-                (student - self._trusted_mean) / (std + self.config.epsilon)
-            ).reshape(-1)
-            direction_alignment = torch.dot(
-                center_memory_response,
-                student_memory_response,
+            # drift.  Corroboration is coordinate-local: unsupported class
+            # directions neither move the mean nor inflate its variance.
+            center, recovery_coordinate_support, support_fraction = (
+                self._recovery_corroboration(center, student)
             )
-            if not bool((direction_alignment > 0.0).item()):
+            if (
+                not bool(recovery_coordinate_support.any().item())
+                or support_fraction
+                < float(self.config.consensus_recovery_fraction)
+            ):
                 return False
         eta = (
             float(self.config.effective_normal_memory_lr)
@@ -830,7 +884,18 @@ class NeuroInspiredAdaptiveBackdoorDefense:
             variance,
             (std * (1.0 + float(self.config.memory_clip_z))).square(),
         )
-        new_variance = (1.0 - eta) * self._trusted_variance + eta * variance
+        proposed_variance = (
+            (1.0 - eta) * self._trusted_variance + eta * variance
+        )
+        new_variance = (
+            proposed_variance
+            if recovery_coordinate_support is None
+            else torch.where(
+                recovery_coordinate_support,
+                proposed_variance,
+                self._trusted_variance,
+            )
+        )
         require_finite_tensor(new_mean, phase="niabd", metric="trusted_mean_update")
         require_finite_tensor(new_variance, phase="niabd", metric="trusted_variance_update")
         self._set_memory(new_mean, new_variance)
@@ -1243,26 +1308,18 @@ class NeuroInspiredAdaptiveBackdoorDefense:
             if anchored_consensus is not None
             else current_consensus
         )
-        student_consensus_distance = float(
-            torch.quantile(
-                (
-                    (student - recovery_consensus).abs()
-                    / (std + self.config.epsilon)
-                )
-                .reshape(-1),
-                0.95,
-            ).item()
-        )
-        student_memory_distance = float(
-            torch.quantile(
-                ((student - previous_mean).abs() / (std + self.config.epsilon))
-                .reshape(-1),
-                0.95,
-            ).item()
+        (
+            _,
+            recovery_coordinate_support,
+            recovery_support_fraction,
+        ) = self._recovery_corroboration(
+            recovery_consensus,
+            student,
         )
         student_supports_drift = (
-            student_consensus_distance
-            <= student_memory_distance + float(self.config.epsilon)
+            anchored_recovery_ready
+            and recovery_support_fraction
+            >= float(self.config.consensus_recovery_fraction)
         )
         self._transition(
             self._round_risk,
@@ -1327,17 +1384,10 @@ class NeuroInspiredAdaptiveBackdoorDefense:
                 purification_excess, float(alpha) * memory_excess
             )
         elif self._phase == self.RECOVERY:
-            # A student-corroborated strict-majority teacher may avoid a pure
-            # historical-drift correction only while its independent robust
-            # teacher score remains below the configured anomaly boundary.
-            # The stricter memory-eligibility conjunction is intentionally not
-            # reused here: during common representation drift its absolute
-            # neuron gates can reject the entire benign cohort, even though the
-            # relative teacher score still separates its abnormal minority.
-            # Memory writes retain the original strict eligibility path.  The
-            # teacher also continues through the full anomaly path above, and
-            # every teacher outside this doubly corroborated set keeps strong
-            # historical correction.
+            # A strict-majority teacher may bypass historical correction only
+            # on proxy/class coordinates independently corroborated by the
+            # pre-distillation student.  Teacher-level membership is not enough
+            # to excuse a localized class direction hidden by broad agreement.
             action_recovery_majority = (
                 anchored_recovery.index_select(0, action_reference_indices)
                 & (
@@ -1349,8 +1399,12 @@ class NeuroInspiredAdaptiveBackdoorDefense:
                 purification_excess,
                 float(alpha) * memory_excess,
             )
+            recovery_bypass = (
+                action_recovery_majority
+                & recovery_coordinate_support.unsqueeze(0)
+            )
             purification_excess = torch.where(
-                action_recovery_majority,
+                recovery_bypass,
                 purification_excess,
                 historical_protection,
             )
