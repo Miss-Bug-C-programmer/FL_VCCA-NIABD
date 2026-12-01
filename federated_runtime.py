@@ -28,6 +28,7 @@ from admission import (
 from defense import DefenseResult, KnowledgeDefenseController
 from federated_client import FederatedClient
 from federated_server import FederatedServer
+from egf import EGFAggregator  # CS2_EGF_INTEGRATION_V1
 from numeric_integrity import require_finite_tensor
 from result_schema import VCAA_ALGORITHM_VERSION
 
@@ -646,6 +647,9 @@ def run_fedagg_server_client(
     enable_client_distillation: bool = True,
     aggregation_rule: str = "mean-soft-probabilities",
     aggregation_trim_fraction: float = 0.1,
+    egf_exp_stepsize: float = 1.0,
+    egf_solver: str = 'power',
+    egf_chunk_size: int = 128,
     clean_ce_weight: float = 0.05,
     attack_plan: Optional[AttackPlan] = None,
     enable_backdoor_diagnostics: bool = False,
@@ -721,6 +725,14 @@ def run_fedagg_server_client(
         strict_numeric_checks=bool(strict_numeric_checks),
         training_policy=training_policy,
     )
+    egf_controller = None
+    if str(aggregation_rule).lower() == 'egf':
+        if admission_controller is not None or defense_controller is not None:
+            raise ValueError('EG+F cannot be combined with VCAA or NIABD in CS2')
+        egf_controller = EGFAggregator(
+            num_clients=len(clients), exp_stepsize=egf_exp_stepsize,
+            solver=egf_solver, chunk_size=egf_chunk_size,
+        )
     if attack_plan is not None and int(attack_plan.num_clients) != len(clients):
         raise ValueError(
             "Attack plan client count must match the active client set."
@@ -934,6 +946,9 @@ def run_fedagg_server_client(
         "backdoor_diagnostics_enabled": int(enable_backdoor_diagnostics),
     }
 
+    if egf_controller is not None:
+        metrics['egf_round_records'] = []
+        metrics['egf_state'] = egf_controller.state_dict()
     start_round_index = 0
     if resume_payload is not None:
         if training_policy is not None and not isinstance(resume_payload.get("training_state"), dict):
@@ -956,6 +971,10 @@ def run_fedagg_server_client(
         if not isinstance(saved_metrics, dict):
             raise ValueError("Checkpoint metrics_state is required for resume.")
         metrics.update(saved_metrics)
+        if egf_controller is not None:
+            if not isinstance(saved_metrics.get('egf_state'), dict):
+                raise ValueError('EG+F resume requires checkpointed EG+F weights')
+            egf_controller.load_state_dict(saved_metrics['egf_state'])
         start_round_index = int(resume_payload["current_round"])
         if start_round_index >= int(rounds):
             return metrics
@@ -969,6 +988,7 @@ def run_fedagg_server_client(
     for round_idx in range(start_round_index, int(rounds)):
         round_number = int(round_idx + 1)
         round_start = time.perf_counter()
+        egf_start_state = egf_controller.state_dict() if egf_controller is not None else None
         round_server_state = _freeze_state_dict(server.model.state_dict())
         round_client_states = [
             _freeze_state_dict(client.model.state_dict()) for client in clients
@@ -1230,14 +1250,23 @@ def run_fedagg_server_client(
                 raise ValueError(
                     "VCAA aggregation weight is missing for an aggregation ID."
                 ) from exc
-        aggregated_probabilities = server.aggregate_admitted_probabilities(
-            knowledge_by_client,
-            aggregation_ids,
-            temperature=float(distill_temperature),
-            aggregation_rule=str(aggregation_rule),
-            trim_fraction=float(aggregation_trim_fraction),
-            weights=aggregation_weights,
-        )
+        if egf_controller is not None:
+            aggregated_probabilities, egf_diagnostics = egf_controller.aggregate(
+                knowledge_by_client, aggregation_ids,
+                temperature=float(distill_temperature),
+            )
+            egf_diagnostics['round'] = round_number
+            metrics['egf_round_records'].append(egf_diagnostics)
+            metrics['egf_state'] = egf_controller.state_dict()
+        else:
+            aggregated_probabilities = server.aggregate_admitted_probabilities(
+                knowledge_by_client,
+                aggregation_ids,
+                temperature=float(distill_temperature),
+                aggregation_rule=str(aggregation_rule),
+                trim_fraction=float(aggregation_trim_fraction),
+                weights=aggregation_weights,
+            )
         if enable_backdoor_diagnostics and aggregated_probabilities is not None:
             target_probability_diagnostic[
                 "diagnostic_aggregated_target_probability"
@@ -1306,6 +1335,10 @@ def run_fedagg_server_client(
             if round_defense_state is not None:
                 defense_controller.restore_state(round_defense_state)
 
+        if rollback and egf_controller is not None:
+            egf_controller.load_state_dict(egf_start_state)
+            metrics['egf_state'] = egf_controller.state_dict()
+            metrics['egf_round_records'][-1]['rolled_back'] = True
         if enable_backdoor_diagnostics:
             student_target_after = _mean_target_probability(
                 server.student_proxy_logits(),
