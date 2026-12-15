@@ -66,6 +66,8 @@ from rpc_transport import (
     rpc_call,
 )
 from result_schema import VCAA_ALGORITHM_VERSION
+from vcaa import VCAA_SUPPORTED_ALGORITHM_VERSIONS
+from vcaa_contribution import OPT_ALGORITHM_VERSION, OPT_ROUND_FIELDS, OPT_TEACHER_FIELDS
 from runtime_trace import RuntimeTrace
 from trainer import distill_with_logits, local_train, predict_logits
 
@@ -1421,6 +1423,8 @@ def _initialize_metrics(
         "runtime_events": [],
         "vcaa_history_size": [],
         "teacher_admission_records": [],
+        "vcaa_contribution_records": [],
+        "vcaa_algorithm_version": getattr(admission_controller, "algorithm_version", "none"),
         "teacher_defense_records": [],
         "attack_type": (
             attack_plan.config.attack_type if attack_plan is not None else "none"
@@ -1503,6 +1507,12 @@ def run_fedagg_server_client_process_async(
     training_policy: Optional[TrainingPolicy] = None,
 ) -> Dict[str, object]:
     """Run real persistent Client processes through localhost TCP RPC."""
+
+    if getattr(admission_controller, "algorithm_version", None) == OPT_ALGORITHM_VERSION:
+        if float(admission_controller.config.contribution_temperature) != float(distill_temperature):
+            raise ValueError("VCAA contribution temperature must match distillation temperature.")
+        if aggregation_rule not in {"mean-soft-probabilities", "mean-probabilities"}:
+            raise ValueError("VCAA contribution optimization requires weighted probability aggregation.")
 
     if int(rounds) != int(trace.rounds):
         raise ValueError("Runtime trace rounds do not match the run.")
@@ -1853,6 +1863,9 @@ def run_fedagg_server_client_process_async(
                         record.effective_weight_ratio_to_uniform
                     )
                     event["vcaa_weighting_mode"] = str(record.weighting_mode)
+                    for key in OPT_TEACHER_FIELDS:
+                        if key in record.components:
+                            event[key] = record.components[key]
                     event["vcaa_threshold_used_for_weighting"] = bool(
                         decision.vcaa_threshold_used_for_weighting
                     )
@@ -1975,7 +1988,7 @@ def run_fedagg_server_client_process_async(
                 decision is not None
                 and str(decision.method).lower() == "vcaa"
                 and str(decision.algorithm_version)
-                == VCAA_ALGORITHM_VERSION
+                in VCAA_SUPPORTED_ALGORITHM_VERSIONS
             ):
                 try:
                     aggregation_weights = [
@@ -2603,6 +2616,9 @@ def run_fedagg_server_client_process_async(
                 defense_records = []
             for key, value in metric_values.items():
                 _append_metric(metrics, key, value)
+            metrics["vcaa_contribution_records"].append(
+                dict(admission_metrics.get("contribution_diagnostics", {}))
+            )
             metrics["teacher_admission_records"].append(
                 admission_records
             )

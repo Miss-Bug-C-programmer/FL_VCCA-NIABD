@@ -1,3 +1,9 @@
+# FedKIND v10 · E8 对照实验
+
+本次新增的同步 EG+F 和 FedPurify 对照见 [FEDPURIFY_E8.md](FEDPURIFY_E8.md) 和 [验证说明](E8_VALIDATION.md)。在此目录执行 `bash run_fedkind_vs_fedpurify.sh --dry-run` 查看矩阵，使用 `bash run_fedkind_vs_fedpurify.sh --dataset ./dataset` 启动正式实验。该入口使用根目录的 v10 贡献优化与当前 NIABD。下方为原项目保留的历史说明。
+
+---
+
 # FedAgg Server-Client with VCAA and NIABD
 
 ## NIABD v9 production semantics

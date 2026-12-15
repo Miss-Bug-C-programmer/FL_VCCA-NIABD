@@ -8,6 +8,9 @@ from dataclasses import dataclass, replace
 from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 import torch
+import numpy as np
+
+from vcaa_contribution import OPT_MODES, OPT_ALGORITHM_VERSION, solve_contributions
 
 from admission import (
     AdmissionDecision,
@@ -19,6 +22,7 @@ from numeric_integrity import require_finite_tensor
 
 
 VCAA_ALGORITHM_VERSION = "vcaa-v9-proxy-information-calibrated-content"
+VCAA_SUPPORTED_ALGORITHM_VERSIONS = (VCAA_ALGORITHM_VERSION, OPT_ALGORITHM_VERSION)
 RESULT_SCHEMA_VERSION = "fedagg-results-v3"
 _ROBUST_MAD_SCALE = 1.4826
 
@@ -67,7 +71,32 @@ class VCAAConfig:
     runtime_age_half_life_ceiling_s: float = 60.0
     runtime_max_age_multiplier: float = 4.0
 
+    contribution_mode: str = "legacy"
+    contribution_lambda_d: float = 0.25
+    contribution_lambda_f: float = 0.1
+    contribution_proxy_weight: float = 1.0
+    contribution_budget: float = 0.25
+    contribution_max_iter: int = 1000
+    contribution_tolerance: float = 1e-7
+    contribution_temperature: float = 2.0
+
+    @property
+    def algorithm_version(self) -> str:
+        return VCAA_ALGORITHM_VERSION if self.contribution_mode == "legacy" else OPT_ALGORITHM_VERSION
+
     def __post_init__(self) -> None:
+        if self.contribution_mode not in OPT_MODES:
+            raise ValueError(f"Invalid VCAA contribution mode: {self.contribution_mode}")
+        for name in ("contribution_lambda_d", "contribution_lambda_f", "contribution_proxy_weight", "contribution_budget"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative.")
+        for name in ("contribution_tolerance", "contribution_temperature"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive.")
+        if self.contribution_max_iter < 1:
+            raise ValueError("contribution_max_iter must be positive.")
         if not 0.0 <= float(self.version_weight) <= 1.0:
             raise ValueError("version_weight must be in [0, 1].")
         if not 0.0 < float(self.time_decay_gamma) < 1.0:
@@ -201,6 +230,7 @@ class VersionContentAwareAdmission:
         synchronous_cohort: bool = False,
     ) -> None:
         self.config = config or VCAAConfig()
+        self.algorithm_version = self.config.algorithm_version
         self._clock = clock
         self._synchronous_cohort = bool(synchronous_cohort)
         self._history: Deque[Tuple[int, Tuple[float, ...]]] = deque(
@@ -740,7 +770,7 @@ class VersionContentAwareAdmission:
         proxy_labels: torch.Tensor,
         current_round: int,
     ) -> AdmissionDecision:
-        if not teacher_knowledge:
+        if not teacher_knowledge and self.config.contribution_mode == "legacy":
             raise ValueError("VCAA requires at least one teacher knowledge packet.")
         if int(current_round) <= 0:
             raise ValueError("current_round must be positive.")
@@ -935,6 +965,59 @@ class VersionContentAwareAdmission:
                 )
             )
 
+        contribution_diagnostics = {}
+        optimized = self.config.contribution_mode != "legacy"
+        if optimized:
+            contribution_diagnostics = {"vcaa_opt_mode": self.config.contribution_mode,
+                                        "vcaa_opt_status": "empty_action_set" if teacher_knowledge else "empty_candidate_set"}
+            if raw_weights:
+                selected = [j for j, record in enumerate(records) if record.admitted]
+                labels = proxy_labels.detach().cpu().long().view(-1)
+                probabilities = torch.stack([
+                    torch.softmax(teacher_knowledge[j].logits.detach().cpu().double()
+                                  / self.config.contribution_temperature, dim=1)
+                    .gather(1, labels[:, None]).squeeze(1)
+                    for j in selected
+                ]).numpy()
+                old = np.array([raw_weights[records[j].client_id] for j in selected])
+                old /= old.sum()
+                solution = solve_contributions(
+                    probabilities,
+                    np.array([records[j].components["consensus_divergence"] for j in selected]),
+                    np.array([records[j].freshness_score for j in selected]),
+                    np.array([records[j].components["version_lag"] for j in selected]),
+                    legacy_weights=old,
+                    mode=self.config.contribution_mode,
+                    lambda_d=self.config.contribution_lambda_d,
+                    lambda_f=self.config.contribution_lambda_f,
+                    proxy_weight=self.config.contribution_proxy_weight,
+                    budget=self.config.contribution_budget,
+                    max_iter=self.config.contribution_max_iter,
+                    tol=self.config.contribution_tolerance,
+                )
+                contribution_diagnostics = solution.diagnostics
+                for k, j in enumerate(selected):
+                    record = records[j]
+                    weight = float(solution.weights[k])
+                    raw_weights[record.client_id] = weight
+                    record.components.update({
+                        "vcaa_opt_prior_weight": float(solution.prior[k]),
+                        "vcaa_opt_legacy_weight": float(old[k]),
+                        "vcaa_aggregation_weight": weight,
+                        "vcaa_student_weight_factor": 1.0,
+                        "weighting_mode": self.config.contribution_mode,
+                    })
+                    records[j] = replace(record, score=weight, aggregation_weight=weight,
+                                         weighting_mode=self.config.contribution_mode)
+            for j, record in enumerate(records):
+                record.components.update({
+                    "vcaa_opt_mode": self.config.contribution_mode,
+                    "vcaa_threshold_used_for_weighting": False,
+                    "vcaa_final_score_used_for_weighting": False,
+                })
+                if not record.admitted:
+                    record.components.update({"vcaa_opt_prior_weight": 0.0, "vcaa_opt_legacy_weight": 0.0})
+
         history_scores = [
             float(record.components["content_score"])
             for record in records
@@ -1047,7 +1130,8 @@ class VersionContentAwareAdmission:
             content_gate_active=bool(gate_active),
             content_threshold_source=str(threshold_source),
             content_history_observations=int(history_observations),
-            vcaa_threshold_used_for_weighting=bool(gate_active),
+            vcaa_threshold_used_for_weighting=bool(gate_active and not optimized),
+            contribution_diagnostics=contribution_diagnostics,
             effective_age_half_life_s=float(self._effective_age_half_life_s),
             effective_max_knowledge_age_s=float(self._effective_max_knowledge_age_s),
             age_scale_mode=str(self.config.age_scale_mode),

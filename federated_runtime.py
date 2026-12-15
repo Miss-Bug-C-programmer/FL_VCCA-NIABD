@@ -31,6 +31,8 @@ from federated_server import FederatedServer
 from egf import EGFAggregator  # CS2_EGF_INTEGRATION_V1
 from numeric_integrity import require_finite_tensor
 from result_schema import VCAA_ALGORITHM_VERSION
+from vcaa import VCAA_SUPPORTED_ALGORITHM_VERSIONS
+from vcaa_contribution import OPT_ALGORITHM_VERSION, OPT_ROUND_FIELDS, OPT_TEACHER_FIELDS
 
 
 def _freeze_state_dict(state_dict: dict) -> dict:
@@ -290,6 +292,7 @@ def _decision_metrics(
         "vcaa_threshold_used_for_weighting": bool(
             decision.vcaa_threshold_used_for_weighting
         ),
+        "contribution_diagnostics": dict(decision.contribution_diagnostics),
         "records": [
             {
                 "client_id": int(record.client_id),
@@ -358,7 +361,7 @@ def _validate_decision(
         )
     current_vcaa = (
         str(decision.method).lower() == "vcaa"
-        and str(decision.algorithm_version) == VCAA_ALGORITHM_VERSION
+        and str(decision.algorithm_version) in VCAA_SUPPORTED_ALGORITHM_VERSIONS
     )
     if current_vcaa and not admitted.issubset(freshness_valid):
         raise ValueError(
@@ -394,10 +397,11 @@ def _validate_decision(
             decision.normalized_aggregation_weights.values()
         )
         if any(
-            not math.isfinite(float(weight)) or float(weight) <= 0.0
+            not math.isfinite(float(weight)) or float(weight) < 0.0
+            or (decision.algorithm_version == VCAA_ALGORITHM_VERSION and float(weight) == 0.0)
             for weight in raw_weights
-        ):
-            raise ValueError("VCAA raw aggregation weights must be finite and positive.")
+        ) or (raw_weights and sum(raw_weights) <= 0.0):
+            raise ValueError("VCAA aggregation weights must be finite, non-negative, and have positive sum (legacy weights strictly positive).")
         if any(
             not math.isfinite(float(weight)) or float(weight) < 0.0
             for weight in normalized_weights
@@ -667,6 +671,12 @@ def run_fedagg_server_client(
     distillation.
     """
 
+    if getattr(admission_controller, "algorithm_version", None) == OPT_ALGORITHM_VERSION:
+        if float(admission_controller.config.contribution_temperature) != float(distill_temperature):
+            raise ValueError("VCAA contribution temperature must match distillation temperature.")
+        if aggregation_rule not in {"mean-soft-probabilities", "mean-probabilities"}:
+            raise ValueError("VCAA contribution optimization requires weighted probability aggregation.")
+
     client_loaders = dataloaders.get("client")
     proxy_loader = dataloaders.get("proxy")
     test_loader = dataloaders.get("test")
@@ -824,6 +834,8 @@ def run_fedagg_server_client(
         "vcaa_threshold_used_for_weighting": [],
         "vcaa_history_size": [],
         "teacher_admission_records": [],
+        "vcaa_contribution_records": [],
+        "vcaa_algorithm_version": getattr(admission_controller, "algorithm_version", "none"),
         "teachers_purified": [],
         "niabd_warmup": [],
         "niabd_anomaly_fraction": [],
@@ -1239,7 +1251,7 @@ def run_fedagg_server_client(
         if (
             decision is not None
             and str(decision.method).lower() == "vcaa"
-            and str(decision.algorithm_version) == VCAA_ALGORITHM_VERSION
+            and str(decision.algorithm_version) in VCAA_SUPPORTED_ALGORITHM_VERSIONS
         ):
             try:
                 aggregation_weights = [
@@ -1593,6 +1605,9 @@ def run_fedagg_server_client(
         )
         metrics["vcaa_history_size"].append(
             admission_metrics.get("vcaa_history_size")
+        )
+        metrics["vcaa_contribution_records"].append(
+            dict(admission_metrics.get("contribution_diagnostics", {}))
         )
         metrics["teacher_admission_records"].append(
             admission_metrics["records"]

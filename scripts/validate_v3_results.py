@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from result_schema import (
     RESULT_SCHEMA_VERSION,
     VCAA_ALGORITHM_VERSION,
+    VCAA_SUPPORTED_ALGORITHM_VERSIONS,
+    OPT_ALGORITHM_VERSION,
     VCAA_V5_ADMISSION_COLUMNS,
     VCAA_V5_RUNTIME_COLUMNS,
     validate_frame,
@@ -132,7 +134,7 @@ def _validate_auxiliary_frame(
     v5 = frame[
         frame.get("vcaa_algorithm_version", pd.Series(index=frame.index))
         .astype(str)
-        .eq(VCAA_ALGORITHM_VERSION)
+        .isin(VCAA_SUPPORTED_ALGORITHM_VERSIONS)
     ]
     if v5.empty:
         return
@@ -181,13 +183,14 @@ def _validate_v5_admission_frame(
     )
     if not admitted.equals(eligible):
         raise ValueError(f"{path.name} VCAA admitted/content-valid flags disagree.")
-    if raw[admitted].isna().any() or (raw[admitted] <= 0.0).any():
+    legacy = frame["vcaa_algorithm_version"].astype(str).eq(VCAA_ALGORITHM_VERSION)
+    if raw[admitted].isna().any() or (raw[admitted] < 0.0).any() or (raw[admitted & legacy] == 0.0).any():
         raise ValueError(f"{path.name} has invalid VCAA v5 raw admitted weights.")
-    if normalized[admitted].isna().any() or (normalized[admitted] <= 0.0).any():
+    if normalized[admitted].isna().any() or (normalized[admitted] < 0.0).any() or (normalized[admitted & legacy] == 0.0).any():
         raise ValueError(
             f"{path.name} has invalid VCAA v5 normalized admitted weights."
         )
-    if ratio[admitted].isna().any() or (ratio[admitted] <= 0.0).any():
+    if ratio[admitted].isna().any() or (ratio[admitted] < 0.0).any() or (ratio[admitted & legacy] == 0.0).any():
         raise ValueError(
             f"{path.name} has invalid VCAA v5 uniform contribution ratios."
         )
@@ -199,7 +202,7 @@ def _validate_v5_admission_frame(
         raise ValueError(
             f"{path.name} has out-of-range VCAA v5 content reliability."
         )
-    if final_score_used[admitted].eq(False).any() or final_score_used[~admitted].eq(True).any():
+    if final_score_used[admitted & legacy].eq(False).any() or final_score_used[~(admitted & legacy)].eq(True).any():
         raise ValueError(f"{path.name} has inconsistent VCAA final score weighting flags.")
     if raw[~admitted].notna().any() and (raw[~admitted].fillna(0.0) != 0.0).any():
         raise ValueError(f"{path.name} assigns raw weight to a rejected teacher.")

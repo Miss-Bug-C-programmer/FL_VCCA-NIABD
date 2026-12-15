@@ -119,7 +119,7 @@ def build_checkpoint_payload(
         "training_state": training_state,
         "algorithm_versions": {
             "vcaa_algorithm_version": (
-                VCAA_ALGORITHM_VERSION if admission_controller is not None else "none"
+                getattr(admission_controller, "algorithm_version", VCAA_ALGORITHM_VERSION) if admission_controller is not None else "none"
             ),
             "niabd_algorithm_version": (
                 NIABD_ALGORITHM_VERSION if defense_controller is not None else "none"

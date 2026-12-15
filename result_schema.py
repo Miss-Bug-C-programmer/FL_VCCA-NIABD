@@ -10,7 +10,8 @@ from typing import Iterable, Mapping, Optional, Sequence
 import pandas as pd
 
 from niabd import NIABD_ALGORITHM_VERSION
-from vcaa import VCAA_ALGORITHM_VERSION
+from vcaa import VCAA_ALGORITHM_VERSION, VCAA_SUPPORTED_ALGORITHM_VERSIONS
+from vcaa_contribution import OPT_ALGORITHM_VERSION, OPT_ROUND_FIELDS
 
 
 RESULT_SCHEMA_VERSION = "fedagg-results-v3"
@@ -362,6 +363,7 @@ def schema_dict() -> dict:
         "result_schema_version": RESULT_SCHEMA_VERSION,
         "evaluation_metric_policy_version": EVALUATION_METRIC_POLICY_VERSION,
         "entries": [asdict(entry) for entry in SCHEMA_ENTRIES],
+        "optional_vcaa_contribution_round_fields": list(OPT_ROUND_FIELDS),
     }
 
 
@@ -468,8 +470,7 @@ def validate_frame(
             if any(value and len(value) != 64 for value in values):
                 raise ValueError(f"{column} contains an invalid SHA-256 value.")
     vcaa_v5_rows = frame[
-        frame["vcaa_algorithm_version"].astype(str)
-        == VCAA_ALGORITHM_VERSION
+        frame["vcaa_algorithm_version"].astype(str).isin(VCAA_SUPPORTED_ALGORITHM_VERSIONS)
     ]
     # The v5 diagnostics below are round-level fields.  Summary rows carry
     # the same algorithm lineage but intentionally retain their compact,
@@ -524,11 +525,37 @@ def validate_frame(
             raise ValueError("VCAA v5 weight dispersion diagnostics are negative.")
         if (saturation[observed] < 0.0).any() or (saturation[observed] > 1.0).any():
             raise ValueError("VCAA v5 saturation fraction is outside [0, 1].")
+    optimized = frame[frame["vcaa_algorithm_version"].astype(str) == OPT_ALGORITHM_VERSION]
+    if not optimized.empty and "round" in frame.columns:
+        missing = sorted(set(OPT_ROUND_FIELDS) - set(optimized.columns))
+        if missing:
+            raise ValueError(f"Optimized VCAA diagnostics missing: {missing}")
+        for _, row in optimized.iterrows():
+            mode = str(row["vcaa_opt_mode"])
+            status = str(row["vcaa_opt_status"])
+            if mode not in {"opt", "opt-budget"} or status not in {"converged", "empty_action_set", "empty_candidate_set"}:
+                raise ValueError("Optimized VCAA mode/status invalid.")
+            if status != "converged":
+                if int(row["admitted_teachers"]) != 0:
+                    raise ValueError("Empty VCAA optimization has admitted teachers.")
+                continue
+            for name in ("vcaa_opt_gap", "vcaa_opt_objective", "vcaa_opt_initial_objective", "vcaa_opt_weighted_lag", "vcaa_opt_stale_mass", "vcaa_opt_budget_violation"):
+                if not math.isfinite(float(row[name])):
+                    raise ValueError(f"Nonfinite optimized VCAA field: {name}")
+            if float(row["vcaa_opt_gap"]) < 0 or float(row["vcaa_opt_objective"]) > float(row["vcaa_opt_initial_objective"]) + 1e-8:
+                raise ValueError("VCAA optimization certificate invalid.")
+            if not -1e-8 <= float(row["vcaa_opt_stale_mass"]) <= 1 + 1e-8:
+                raise ValueError("VCAA stale contribution mass outside [0,1].")
+            if mode == "opt-budget":
+                budget = float(row["vcaa_opt_budget_effective"])
+                if not math.isfinite(budget) or float(row["vcaa_opt_weighted_lag"]) > budget + 1e-8 or float(row["vcaa_opt_budget_violation"]) > 1e-8:
+                    raise ValueError("VCAA lag budget violated.")
     if method is not None:
         method = str(method).lower()
-        expected_vcaa = VCAA_ALGORITHM_VERSION if method in {"vcaa", "vcaa-niabd"} else "none"
+        expected_vcaa = set(VCAA_SUPPORTED_ALGORITHM_VERSIONS) if method in {"vcaa", "vcaa-niabd"} else {"none"}
         expected_niabd = NIABD_ALGORITHM_VERSION if method in {"niabd", "vcaa-niabd"} else "none"
-        if set(frame["vcaa_algorithm_version"].astype(str)) != {expected_vcaa}:
+        observed_vcaa = set(frame["vcaa_algorithm_version"].astype(str))
+        if len(observed_vcaa) != 1 or not observed_vcaa.issubset(expected_vcaa):
             raise ValueError("VCAA algorithm lineage does not match method.")
         if set(frame["niabd_algorithm_version"].astype(str)) != {expected_niabd}:
             raise ValueError("NIABD algorithm lineage does not match method.")

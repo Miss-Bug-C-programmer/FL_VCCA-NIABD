@@ -17,6 +17,7 @@ import pandas as pd
 import torch
 
 from attacks import AttackConfig, AttackPlan
+from egf import EGF_ALGORITHM_VERSION
 from checkpointing import (
     build_checkpoint_payload,
     load_checkpoint,
@@ -50,6 +51,7 @@ from runtime_trace import (
     load_runtime_profile,
 )
 from vcaa import VCAAConfig, VersionContentAwareAdmission
+from vcaa_contribution import OPT_MODES, OPT_ROUND_FIELDS, OPT_TEACHER_FIELDS
 from result_schema import (
     AGGREGATION_ALGORITHM_VERSION,
     EVALUATION_METRIC_POLICY_VERSION,
@@ -119,7 +121,7 @@ ADMISSION_COLUMNS = (
     "vcaa_final_score_used_for_weighting",
     "effective_age_half_life_s", "effective_max_knowledge_age_s",
     "age_scale_mode",
-)
+) + OPT_TEACHER_FIELDS
 
 DEFENSE_COLUMNS = (
     "run_uid", "dataset", "seed", "round", "topology", "num_clients",
@@ -192,7 +194,7 @@ RUNTIME_EVENT_COLUMNS = (
     "vcaa_effective_weight_ratio_to_uniform", "vcaa_weighting_mode",
     "vcaa_threshold_used_for_weighting",
     "vcaa_final_score_used_for_weighting",
-)
+) + OPT_TEACHER_FIELDS
 
 BACKDOOR_COLUMNS = (
     "run_uid", "dataset", "seed", "round", "runtime", "strategy",
@@ -366,7 +368,7 @@ def _lineage_versions(metrics: dict) -> dict[str, str]:
     return {
         "result_schema_version": RESULT_SCHEMA_VERSION,
         "vcaa_algorithm_version": (
-            VCAA_ALGORITHM_VERSION
+            str(metrics.get("vcaa_algorithm_version", VCAA_ALGORITHM_VERSION))
             if "vcaa" in strategy
             else "none"
         ),
@@ -375,7 +377,10 @@ def _lineage_versions(metrics: dict) -> dict[str, str]:
             if "niabd" in strategy
             else "none"
         ),
-        "aggregation_algorithm_version": AGGREGATION_ALGORITHM_VERSION,
+        "aggregation_algorithm_version": (
+            EGF_ALGORITHM_VERSION if metrics.get("aggregation_rule") == "egf"
+            else AGGREGATION_ALGORITHM_VERSION
+        ),
     }
 
 
@@ -1090,6 +1095,10 @@ def _round_rows(
                 )
             ),
         }
+        opt_records = metrics.get("vcaa_contribution_records", [])
+        opt_record = opt_records[round_idx] if round_idx < len(opt_records) else {}
+        for key in OPT_ROUND_FIELDS:
+            row[key] = opt_record.get(key, np.nan)
         row["evaluation_metric_policy_version"] = EVALUATION_METRIC_POLICY_VERSION
         yield mask_invalid_accuracy_record(row)
 
@@ -1439,6 +1448,23 @@ def _summary_row(
         "ta_valid_rounds": sum(pd.notna(row.get("ta", row["accuracy"])) for row in rows),
         "aa_valid_rounds": sum(pd.notna(row.get("aa", row.get("basr_global", np.nan))) for row in rows),
     })
+    optimized_rows = [row for row in rows if row.get("vcaa_opt_status") == "converged"]
+    budget_rows = [row for row in optimized_rows if row.get("vcaa_opt_mode") == "opt-budget"]
+    fixed_budget_rows = [row for row in budget_rows if not bool(row.get("vcaa_opt_budget_relaxed"))]
+    summary.update({
+        "vcaa_opt_mode": last.get("vcaa_opt_mode", np.nan),
+        "vcaa_opt_converged_rounds": len(optimized_rows) if pd.notna(last.get("vcaa_opt_mode")) else np.nan,
+        "vcaa_opt_empty_rounds": sum(row.get("vcaa_opt_status") in {"empty_action_set", "empty_candidate_set"} for row in rows) if pd.notna(last.get("vcaa_opt_mode")) else np.nan,
+        "vcaa_opt_budget_relaxed_rounds": sum(bool(row["vcaa_opt_budget_relaxed"]) for row in budget_rows) if budget_rows else np.nan,
+        "vcaa_opt_budget_activation_rate": float(np.mean([bool(row["vcaa_opt_budget_active"]) for row in fixed_budget_rows])) if fixed_budget_rows else np.nan,
+        "vcaa_opt_budget_violation_rate": float(np.mean([float(row["vcaa_opt_budget_violation"]) > 1e-8 for row in budget_rows])) if budget_rows else np.nan,
+        "vcaa_opt_mean_stale_mass": float(np.mean([row["vcaa_opt_stale_mass"] for row in optimized_rows])) if optimized_rows else np.nan,
+        "vcaa_opt_max_stale_mass_fixed_budget": max((row["vcaa_opt_stale_mass"] for row in fixed_budget_rows), default=np.nan),
+        "vcaa_opt_mean_proxy_nll": float(np.mean([row["vcaa_opt_proxy_nll"] for row in optimized_rows])) if optimized_rows else np.nan,
+        "vcaa_opt_mean_legacy_proxy_nll": float(np.mean([row["vcaa_opt_legacy_proxy_nll"] for row in optimized_rows])) if optimized_rows else np.nan,
+        "vcaa_opt_mean_solver_time_s": float(np.mean([row["vcaa_opt_time_s"] for row in optimized_rows])) if optimized_rows else np.nan,
+        "vcaa_opt_max_gap": max((row["vcaa_opt_gap"] for row in optimized_rows), default=np.nan),
+    })
     return summary
 
 
@@ -1721,7 +1747,7 @@ def _runtime_event_rows(
             "niabd_algorithm_version": _lineage_versions(metrics)[
                 "niabd_algorithm_version"
             ],
-            "aggregation_algorithm_version": AGGREGATION_ALGORITHM_VERSION,
+            "aggregation_algorithm_version": _lineage_versions(metrics)["aggregation_algorithm_version"],
             "run_class": str(metrics.get("run_class", "smoke")),
             "attack_condition": str(
                 metrics.get("attack_condition", "clean")
@@ -1759,6 +1785,8 @@ def _standard_csv_columns() -> dict[str, tuple[str, ...]]:
 def _ensure_csv_header(path: str, columns: tuple[str, ...]) -> None:
     if not os.path.exists(path):
         pd.DataFrame(columns=list(columns)).to_csv(path, index=False)
+    elif tuple(pd.read_csv(path, nrows=0).columns) != tuple(columns):
+        raise ValueError(f"Existing CSV header differs from the current schema: {path}. Use a new output directory.")
 
 
 def _strategy_name(enable_vcaa: bool, enable_niabd: bool) -> str:
@@ -1920,12 +1948,20 @@ def run_experiment(
     checkpoint_every_rounds: int = 0,
     checkpoint_dir: str = "",
     resume_from_checkpoint: str = "",
+    student_snapshot_rounds: List[int] | None = None,
     training_policy: TrainingPolicy | None = None,
 ) -> None:
     _validate_method_aggregation_compatibility(
         enable_vcaa=bool(enable_vcaa),
         aggregation_rule=str(aggregation_rule),
     )
+    if aggregation_rule == "egf" and (runtime != "sync" or enable_vcaa or enable_niabd):
+        raise ValueError("EG+F requires sync, --method baseline and full participation.")
+    if student_snapshot_rounds:
+        if (runtime != "sync" or append or resume_from_checkpoint
+                or any(len(axis or [0]) != 1 for axis in (seeds, num_clients_list, partition_schemes))
+                or any(not 1 <= n <= rounds for n in student_snapshot_rounds)):
+            raise ValueError("Student snapshots require one fresh sync run and valid round numbers.")
     # Normalize the attack window at the API boundary as well as in the CLI.
     # Programmatic callers must receive the same clean-run and active-attack
     # validation before any output or data loading is started.
@@ -1954,6 +1990,13 @@ def run_experiment(
         )
         for num_clients in num_clients_list
     }
+    if enable_vcaa and vcaa_config.contribution_mode != "legacy":
+        if float(vcaa_config.contribution_temperature) != float(distill_temperature):
+            # Do not dataclasses.replace VCAAConfig: its derived age values would
+            # become explicit configuration values. Require consistent inputs.
+            raise ValueError("VCAA optimization temperature must match distill_temperature.")
+        if aggregation_rule not in {"mean-soft-probabilities", "mean-probabilities"}:
+            raise ValueError("VCAA contribution optimization requires weighted probability aggregation.")
     os.makedirs(outdir, exist_ok=True)
     schema_path = os.path.join(outdir, "result_schema_v3.json")
     write_schema(schema_path)
@@ -2014,12 +2057,14 @@ def run_experiment(
         "admission_owner": "vcaa" if enable_vcaa else "none",
         "defense_owner": "niabd" if enable_niabd else "none",
         "vcaa_algorithm_version": (
-            VCAA_ALGORITHM_VERSION if enable_vcaa else "none"
+            vcaa_config.algorithm_version if enable_vcaa else "none"
         ),
         "niabd_algorithm_version": (
             NIABD_ALGORITHM_VERSION if enable_niabd else "none"
         ),
         "vcaa_config": asdict(vcaa_config) if enable_vcaa else None,
+        "vcaa_contribution_mode": vcaa_config.contribution_mode if enable_vcaa else "none",
+        "distill_temperature": float(distill_temperature),
         "age_scale_mode": str(vcaa_config.age_scale_mode) if enable_vcaa else "none",
         "freshness_runtime_semantics": (
             "synchronous-cohort-transport-age-validity"
@@ -2323,6 +2368,14 @@ def run_experiment(
                         server_architecture=str(server_architecture),
                         client_architectures=effective_client_architectures,
                     )
+                    if student_snapshot_rounds:
+                        from purify_snapshots import snapshot_callback
+                        checkpoint_callback = snapshot_callback(
+                            callback=checkpoint_callback, outdir=outdir,
+                            selected=set(student_snapshot_rounds), model=server_model,
+                            clients=client_models, loaders=dataloaders, plan=attack_plan,
+                            manifest=manifest, uid=run_uid,
+                        )
                     if runtime == "sync":
                         metrics = run_fedagg_server_client(
                             client_models,
@@ -2410,6 +2463,11 @@ def run_experiment(
                         Path(outdir, f"{run_uid}_training_diagnostics.json").write_text(
                             json.dumps({"policy": asdict(training_policy), "rounds": metrics.get("training_diagnostics", [])},
                                        ensure_ascii=False, indent=2), encoding="utf-8")
+                    if aggregation_rule == "egf":
+                        Path(outdir, "egf_rounds.json").write_text(
+                            json.dumps(metrics["egf_round_records"], allow_nan=False),
+                            encoding="utf-8",
+                        )
                     strategy = _strategy_name(
                         enable_vcaa,
                         enable_niabd,
@@ -2642,6 +2700,7 @@ def main() -> None:
         "--aggregation-rule",
         choices=[
             "mean-soft-probabilities",
+            "egf",
             "median-probabilities",
             "trimmed-mean-probabilities",
             "confidence-consistency-filtered-mean",
@@ -2816,6 +2875,13 @@ def main() -> None:
             "while retaining client uploads and server distillation."
         ),
     )
+    parser.add_argument("--vcaa-contribution-mode", choices=OPT_MODES, default="legacy")
+    parser.add_argument("--vcaa-contribution-lambda-d", type=float, default=0.25)
+    parser.add_argument("--vcaa-contribution-lambda-f", type=float, default=0.1)
+    parser.add_argument("--vcaa-contribution-proxy-weight", type=float, default=1.0)
+    parser.add_argument("--vcaa-contribution-budget", type=float, default=0.25)
+    parser.add_argument("--vcaa-contribution-max-iter", type=int, default=1000)
+    parser.add_argument("--vcaa-contribution-tolerance", type=float, default=1e-7)
     parser.add_argument("--vcaa-version-weight", type=float, default=0.5)
     parser.add_argument("--vcaa-time-decay-gamma", type=float, default=0.99)
     parser.add_argument("--vcaa-time-unit-s", type=float, default=60.0)
@@ -3053,6 +3119,8 @@ def main() -> None:
     parser.add_argument("--append", action="store_true")
     parser.add_argument("--checkpoint-every-rounds", type=int, default=0)
     parser.add_argument("--checkpoint-dir", default="")
+    parser.add_argument("--student-snapshot-rounds", default="",
+                        help="Comma-separated rounds for server-only post-training evaluation.")
     parser.add_argument("--resume-from-checkpoint", default="")
     parser.add_argument("--training-policy", choices=["legacy", "balanced"], default="balanced")
     parser.add_argument("--server-distill-lr", type=float, default=0.01)
@@ -3177,6 +3245,14 @@ def main() -> None:
         ),
     )
     vcaa_config = VCAAConfig(
+        contribution_mode=args.vcaa_contribution_mode,
+        contribution_lambda_d=args.vcaa_contribution_lambda_d,
+        contribution_lambda_f=args.vcaa_contribution_lambda_f,
+        contribution_proxy_weight=args.vcaa_contribution_proxy_weight,
+        contribution_budget=args.vcaa_contribution_budget,
+        contribution_max_iter=args.vcaa_contribution_max_iter,
+        contribution_tolerance=args.vcaa_contribution_tolerance,
+        contribution_temperature=args.distill_temperature,
         version_weight=args.vcaa_version_weight,
         time_decay_gamma=args.vcaa_time_decay_gamma,
         time_unit_s=args.vcaa_time_unit_s,
@@ -3333,6 +3409,7 @@ def main() -> None:
         checkpoint_every_rounds=args.checkpoint_every_rounds,
         checkpoint_dir=args.checkpoint_dir,
         resume_from_checkpoint=args.resume_from_checkpoint,
+        student_snapshot_rounds=_parse_int_list(args.student_snapshot_rounds),
     )
 
 

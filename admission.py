@@ -95,6 +95,7 @@ class AdmissionDecision:
     effective_age_half_life_s: float = float("nan")
     effective_max_knowledge_age_s: float = float("nan")
     age_scale_mode: str = "fixed"
+    contribution_diagnostics: Dict[str, float | int | bool | str] = field(default_factory=dict)
 
 
 class TeacherAdmissionController(Protocol):
