@@ -98,27 +98,31 @@ class PreActResNet18(nn.Module):
         *,
         in_channels: int = 3,
         small_input: bool = True,
+        base_channels: int = 64,
     ) -> None:
         super().__init__()
-        self.in_channels = 64
+        width = int(base_channels)
+        if width < 1:
+            raise ValueError("base_channels must be positive.")
+        self.in_channels = width
         if bool(small_input):
             self.conv1 = nn.Conv2d(
-                int(in_channels), 64, kernel_size=3, stride=1, padding=1, bias=False
+                int(in_channels), width, kernel_size=3, stride=1, padding=1, bias=False
             )
             self.maxpool = nn.Identity()
         else:
             self.conv1 = nn.Conv2d(
-                int(in_channels), 64, kernel_size=7, stride=2, padding=3, bias=False
+                int(in_channels), width, kernel_size=7, stride=2, padding=3, bias=False
             )
             self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
-        self.layer1 = self._make_layer(64, blocks=2, stride=1)
-        self.layer2 = self._make_layer(128, blocks=2, stride=2)
-        self.layer3 = self._make_layer(256, blocks=2, stride=2)
-        self.layer4 = self._make_layer(512, blocks=2, stride=2)
-        self.bn = nn.BatchNorm2d(512)
+        self.layer1 = self._make_layer(width, blocks=2, stride=1)
+        self.layer2 = self._make_layer(2 * width, blocks=2, stride=2)
+        self.layer3 = self._make_layer(4 * width, blocks=2, stride=2)
+        self.layer4 = self._make_layer(8 * width, blocks=2, stride=2)
+        self.bn = nn.BatchNorm2d(8 * width)
         self.relu = nn.ReLU(inplace=True)
         self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
-        self.fc = nn.Linear(512, int(num_classes))
+        self.fc = nn.Linear(8 * width, int(num_classes))
         self._initialize_parameters()
 
     def _make_layer(self, out_channels: int, *, blocks: int, stride: int) -> nn.Sequential:
@@ -159,11 +163,13 @@ def build_resnet18_v2(
     *,
     in_channels: int = 3,
     small_input: bool = True,
+    base_channels: int = 64,
 ) -> nn.Module:
     return PreActResNet18(
         int(num_classes),
         in_channels=int(in_channels),
         small_input=bool(small_input),
+        base_channels=base_channels,
     )
 
 
@@ -197,12 +203,16 @@ def build_mobilenet_v2(
     *,
     in_channels: int = 3,
     small_input: bool = True,
+    width_mult: float = 1.0,
 ) -> nn.Module:
-    model = mobilenet_v2(weights=None, num_classes=int(num_classes))
+    model = mobilenet_v2(
+        weights=None, num_classes=int(num_classes), width_mult=float(width_mult)
+    )
+    stem_channels = model.features[0][0].out_channels
     if bool(small_input):
         model.features[0][0] = nn.Conv2d(
             int(in_channels),
-            32,
+            stem_channels,
             kernel_size=3,
             stride=1,
             padding=1,
@@ -211,7 +221,7 @@ def build_mobilenet_v2(
     elif int(in_channels) != 3:
         model.features[0][0] = nn.Conv2d(
             int(in_channels),
-            32,
+            stem_channels,
             kernel_size=3,
             stride=2,
             padding=1,

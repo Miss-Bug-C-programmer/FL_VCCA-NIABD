@@ -228,6 +228,13 @@ def generate_runtime_trace(
 
     slow_count = int(math.ceil(int(num_clients) * slow_fraction))
     slow_clients = set(range(max(0, int(num_clients) - slow_count), int(num_clients)))
+    if "slow_client_ids" in profile:
+        ids = profile["slow_client_ids"]
+        if (not isinstance(ids, list) or len(ids) != slow_count
+                or any(type(i) is not int or not 0 <= i < int(num_clients) for i in ids)
+                or len(set(ids)) != slow_count):
+            raise ValueError("slow_client_ids must match the slow fraction and be unique valid IDs.")
+        slow_clients = set(ids)
     explicit = profile.get("events", {})
     if not isinstance(explicit, dict):
         raise ValueError("Runtime profile events must be an object.")

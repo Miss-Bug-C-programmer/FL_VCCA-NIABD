@@ -49,7 +49,17 @@ def build_model(
 ) -> nn.Module:
     architecture = str(architecture).lower()
     spec = dataset_spec(dataset_name)
-    if architecture == "resnet18":
+    if architecture == "resnet18_v2_w025":
+        model = build_resnet18_v2(
+            spec.num_classes, in_channels=spec.in_channels,
+            small_input=spec.small_input, base_channels=16,
+        )
+    elif architecture == "mobilenet_v2_w050":
+        model = build_mobilenet_v2(
+            spec.num_classes, in_channels=spec.in_channels,
+            small_input=spec.small_input, width_mult=0.5,
+        )
+    elif architecture == "resnet18":
         model = build_resnet18(
             spec.num_classes,
             in_channels=spec.in_channels,
@@ -72,9 +82,18 @@ def build_model(
     else:
         raise ValueError(
             f"Unsupported architecture={architecture!r}; expected resnet18, "
-            "resnet18_v2, small_cnn, or mobilenet_v2."
+            "resnet18_v2, small_cnn, mobilenet_v2, resnet18_v2_w025 or mobilenet_v2_w050."
         )
     return model.to(torch.device(device))
+
+
+def build_seeded_model(
+    architecture: str, *, dataset_name: str, device, seed: int
+) -> nn.Module:
+    """All constructors initialize on CPU, then move weights to the target device."""
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(int(seed))
+        return build_model(architecture, dataset_name=dataset_name, device=device)
 
 
 def build_models(
@@ -85,6 +104,7 @@ def build_models(
     server_architecture: str = "resnet18",
     client_architecture: str | None = None,
     client_architectures: Sequence[str] | None = None,
+    paired_init_seed: int | None = None,
 ) -> tuple[List[nn.Module], nn.Module]:
     """Build one global student and one local teacher per client."""
 
@@ -104,6 +124,21 @@ def build_models(
     )
     if len(assignments) != int(num_clients):
         raise ValueError("client_architectures must contain one value per client.")
+    if paired_init_seed is not None:
+        # Match the process worker seed in process_runtime.py.
+        clients = [
+            build_seeded_model(
+                name, dataset_name=dataset_name, device=device,
+                seed=paired_init_seed + 10000 + client_id,
+            )
+            for client_id, name in enumerate(assignments)
+        ]
+        server = build_seeded_model(
+            server_architecture, dataset_name=dataset_name, device=device,
+            seed=paired_init_seed,
+        )
+        return clients, server
+
     clients = [
         build_model(
             assignments[client_id],

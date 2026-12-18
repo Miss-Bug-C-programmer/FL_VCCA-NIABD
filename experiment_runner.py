@@ -1943,6 +1943,7 @@ def run_experiment(
     aggregation_trim_fraction: float = 0.1,
     clean_ce_weight: float = 0.05,
     server_architecture: str = "resnet18",
+    paired_model_init: bool = False,
     client_architectures: List[str] | None = None,
     attack_condition: str = "",
     checkpoint_every_rounds: int = 0,
@@ -2081,6 +2082,21 @@ def run_experiment(
         "training_policy_version": "fedagg-training-balanced-v4" if training_policy else "legacy",
         "training_policy": asdict(training_policy) if training_policy else None,
     }
+    if paired_model_init:
+        manifest["paired_model_init"] = "server=seed,client=seed+10000+id"
+        counts = {}
+        for names in client_architectures_by_num_clients.values():
+            for name in names:
+                if name not in counts:
+                    with torch.random.fork_rng(devices=[]):
+                        counts[name] = model_parameter_count(
+                            build_model(name, dataset_name=dataset_name, device="cpu")
+                        )
+        manifest["parameters_by_architecture"] = counts
+        manifest["client_parameters_total_by_num_clients"] = {
+            key: sum(counts[name] for name in names)
+            for key, names in client_architectures_by_num_clients.items()
+        }
     manifest_bytes = json.dumps(
         manifest, sort_keys=True, ensure_ascii=False
     ).encode("utf-8")
@@ -2316,9 +2332,14 @@ def run_experiment(
                             device=device,
                             server_architecture=str(server_architecture),
                             client_architectures=effective_client_architectures,
+                            paired_init_seed=int(seed) if paired_model_init else None,
                         )
                     else:
                         assert process_config is not None
+                        if paired_model_init:
+                            # No training has started. Seed CPU weight initialization
+                            # independently of dataset loading and trace construction.
+                            torch.random.default_generator.manual_seed(int(seed))
                         server_model = build_model(
                             str(server_architecture),
                             dataset_name=dataset_name,
@@ -2712,6 +2733,10 @@ def main() -> None:
         "--server-architecture",
         choices=["resnet18", "resnet18_v2", "small_cnn", "mobilenet_v2"],
         default="resnet18",
+    )
+    parser.add_argument(
+        "--paired-model-init", action="store_true",
+        help="Match server and per-client initialization across sync and process runs.",
     )
     parser.add_argument(
         "--client-architectures",
@@ -3400,6 +3425,7 @@ def main() -> None:
         clean_ce_weight=args.clean_ce_weight,
         training_policy=training_policy,
         server_architecture=args.server_architecture,
+        paired_model_init=args.paired_model_init,
         client_architectures=(
             _parse_str_list(args.client_architectures)
             if args.client_architectures
