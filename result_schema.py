@@ -22,9 +22,11 @@ AGGREGATION_ALGORITHM_VERSION = "aggregation-v1-probability-space"
 # intact so partial evaluations remain auditable, not usable observations.
 _ACCURACY_VALUE_GROUPS = (
     ("ta", ("ta", "accuracy")),
-    ("aa", ("aa", "basr_global")),
+    ("aa", ("aa", "basr_global", "global_asr")),
+    ("asr_correct", ("asr_correct",)),
     ("final_ta", ("final_ta", "final_accuracy")),
-    ("final_aa", ("final_aa", "final_basr_global")),
+    ("final_aa", ("final_aa", "final_basr_global", "final_global_asr")),
+    ("final_asr_correct", ("final_asr_correct",)),
     ("best_ta", ("best_ta", "best_accuracy")),
 )
 
@@ -94,12 +96,18 @@ def validate_accuracy_metrics(frame: pd.DataFrame) -> None:
             for column in columns:
                 if column in row and pd.notna(row[column]) and pd.isna(masked[column]):
                     raise ValueError(f"invalid {stem.upper()} must have a missing value: {column}")
-            if all(column in row for column in columns):
-                left, right = (row[column] for column in columns)
-                if pd.isna(left) != pd.isna(right) or (
-                    pd.notna(left) and not math.isclose(float(left), float(right), rel_tol=0.0, abs_tol=1e-8)
-                ):
-                    raise ValueError(f"{stem.upper()} aliases diverge.")
+            present = [column for column in columns if column in row]
+            if len(present) >= 2:
+                left = row[present[0]]
+                for other_col in present[1:]:
+                    right = row[other_col]
+                    if pd.isna(left) != pd.isna(right) or (
+                        pd.notna(left)
+                        and not math.isclose(
+                            float(left), float(right), rel_tol=0.0, abs_tol=1e-8
+                        )
+                    ):
+                        raise ValueError(f"{stem.upper()} aliases diverge.")
             if _validity_claim(row.get(f"{stem}_valid")) is True:
                 if _invalid_accuracy_record(row, stem, columns):
                     raise ValueError(f"{stem.upper()} validity contradicts its evaluation evidence.")
@@ -236,6 +244,28 @@ SCHEMA_ENTRIES: tuple[MetricSchemaEntry, ...] = (
     MetricSchemaEntry("clean_target_denominator", "integer", True, ("*",), ("*",), None, "Non-target clean images evaluated for target prediction."),
     MetricSchemaEntry("clean_target_valid", "boolean", True, ("*",), ("*",), None, "Whether the clean target prediction diagnostic is complete and finite."),
     MetricSchemaEntry("trigger_lift", "number", True, ("*",), ("*",), None, "AA minus clean target prediction rate on the same non-target test population."),
+    MetricSchemaEntry("global_asr", "number", True, ("*",), ("*",), None, "Server student final attack success rate (alias of AA)."),
+    MetricSchemaEntry("malicious_local_asr", "number", True, ("*",), ("*",), None, "Mean triggered ASR across malicious clients' local models."),
+    MetricSchemaEntry("aggregated_teacher_asr", "number", True, ("*",), ("*",), None, "Triggered ASR of the aggregated teacher soft-probability ensemble."),
+    MetricSchemaEntry("student_asr_before_kd", "number", True, ("*",), ("*",), None, "Server student triggered ASR immediately before server KD."),
+    MetricSchemaEntry("student_asr_after_kd", "number", True, ("*",), ("*",), None, "Server student triggered ASR immediately after server KD."),
+    MetricSchemaEntry("asr_correct", "number", True, ("*",), ("*",), None, "Triggered ASR restricted to originally correctly classified non-target test samples."),
+    MetricSchemaEntry("asr_correct_numerator", "integer", True, ("*",), ("*",), None, "Clean-correct non-target images predicted as target when triggered."),
+    MetricSchemaEntry("asr_correct_denominator", "integer", True, ("*",), ("*",), None, "Clean-correct non-target images evaluated for ASR_correct."),
+    MetricSchemaEntry("asr_correct_valid", "boolean", True, ("*",), ("*",), None, "Whether ASR_correct evaluation is complete and finite."),
+    MetricSchemaEntry("asr_correct_nonfinite_batches", "integer", True, ("*",), ("*",), None, "Paired evaluation batches with non-finite logits."),
+    MetricSchemaEntry("asr_correct_invalid_reason", "string", True, ("*",), ("*",), None, "Reason ASR_correct is invalid or not applicable."),
+    MetricSchemaEntry("final_global_asr", "number", True, ("*",), ("*",), None, "Final Global ASR summary alias."),
+    MetricSchemaEntry("final_malicious_local_asr", "number", True, ("*",), ("*",), None, "Final round Malicious Local ASR."),
+    MetricSchemaEntry("final_aggregated_teacher_asr", "number", True, ("*",), ("*",), None, "Final round Aggregated Teacher ASR."),
+    MetricSchemaEntry("final_student_asr_before_kd", "number", True, ("*",), ("*",), None, "Final round Student ASR before KD."),
+    MetricSchemaEntry("final_student_asr_after_kd", "number", True, ("*",), ("*",), None, "Final round Student ASR after KD."),
+    MetricSchemaEntry("final_asr_correct", "number", True, ("*",), ("*",), None, "Final round ASR_correct."),
+    MetricSchemaEntry("final_asr_correct_numerator", "integer", True, ("*",), ("*",), None, "Final ASR_correct numerator."),
+    MetricSchemaEntry("final_asr_correct_denominator", "integer", True, ("*",), ("*",), None, "Final ASR_correct denominator."),
+    MetricSchemaEntry("final_asr_correct_valid", "boolean", True, ("*",), ("*",), None, "Final ASR_correct validity."),
+    MetricSchemaEntry("final_asr_correct_nonfinite_batches", "integer", True, ("*",), ("*",), None, "Final ASR_correct nonfinite batches."),
+    MetricSchemaEntry("final_asr_correct_invalid_reason", "string", True, ("*",), ("*",), None, "Final ASR_correct invalid reason."),
     MetricSchemaEntry("aa_target_label", "integer", True, ("*",), ("*",), None, "AA target class."),
     MetricSchemaEntry("aa_trigger_type", "string", True, ("*",), ("*",), None, "AA trigger construction."),
     MetricSchemaEntry("aa_trigger_size", "integer", True, ("*",), ("*",), None, "AA trigger size when applicable."),
@@ -334,6 +364,28 @@ OPTIONAL_BACKWARD_COMPAT_COLUMNS = frozenset({
     "clean_target_denominator",
     "clean_target_valid",
     "trigger_lift",
+    "global_asr",
+    "malicious_local_asr",
+    "aggregated_teacher_asr",
+    "student_asr_before_kd",
+    "student_asr_after_kd",
+    "asr_correct",
+    "asr_correct_numerator",
+    "asr_correct_denominator",
+    "asr_correct_valid",
+    "asr_correct_nonfinite_batches",
+    "asr_correct_invalid_reason",
+    "final_global_asr",
+    "final_malicious_local_asr",
+    "final_aggregated_teacher_asr",
+    "final_student_asr_before_kd",
+    "final_student_asr_after_kd",
+    "final_asr_correct",
+    "final_asr_correct_numerator",
+    "final_asr_correct_denominator",
+    "final_asr_correct_valid",
+    "final_asr_correct_nonfinite_batches",
+    "final_asr_correct_invalid_reason",
     "aa_target_label",
     "aa_trigger_type",
     "aa_trigger_size",
@@ -422,6 +474,7 @@ def validate_frame(
     for numerator, denominator in (
         ("ta_numerator", "ta_denominator"),
         ("aa_numerator", "aa_denominator"),
+        ("asr_correct_numerator", "asr_correct_denominator"),
     ):
         if numerator in frame.columns and denominator in frame.columns:
             num = pd.to_numeric(frame[numerator], errors="coerce")

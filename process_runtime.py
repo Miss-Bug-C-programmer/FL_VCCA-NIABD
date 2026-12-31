@@ -20,11 +20,15 @@ import uuid
 import torch
 
 from attacks import (
+    ASR_CORRECT_DEFAULTS,
+    STAGE_ASR_DEFAULTS,
     AttackPlan,
     BackdoorBatchPoisoner,
+    evaluate_aa,
     evaluate_ta,
     evaluate_backdoor_suite,
     split_defense_diagnostics,
+    wrap_proxy_loader_for_attack,
 )
 from admission import (
     TeacherAdmissionController,
@@ -586,6 +590,24 @@ def _client_process_main(
                 loader_mp_context=config.loader_mp_context,
             )
         )
+        worker_proxy_labels = None
+        if (
+            attack_plan is not None
+            and float(attack_plan.config.proxy_poison_ratio) > 0.0
+            and hasattr(proxy_input_loader.dataset, "dataset")
+            and hasattr(proxy_input_loader.dataset, "indices")
+        ):
+            base_train = proxy_input_loader.dataset.dataset
+            worker_proxy_labels = [
+                int(base_train[int(i)][1])
+                for i in proxy_input_loader.dataset.indices
+            ]
+        proxy_input_loader, worker_triggered_proxy = wrap_proxy_loader_for_attack(
+            proxy_input_loader,
+            plan=attack_plan,
+            include_labels=False,
+            proxy_labels=worker_proxy_labels,
+        )
         dataloaders = {
             "private": private_loader,
             "proxy_input": proxy_input_loader,
@@ -683,6 +705,8 @@ def _client_process_main(
                         "local_model_version": local_model_version, "rng": capture_rng_state()}
             task_snapshots[active_task_id] = snapshot
             source_round = int(task["source_round"])
+            if worker_triggered_proxy is not None:
+                worker_triggered_proxy.set_round(source_round)
             numeric_context = {
                 "round": source_round,
                 "sender": f"client:{int(client_id)}",
@@ -1464,6 +1488,8 @@ def _initialize_metrics(
         "clean_target_denominator": [],
         "clean_target_valid": [],
         "trigger_lift": [],
+        **{key: [] for key in ASR_CORRECT_DEFAULTS},
+        **{key: [] for key in STAGE_ASR_DEFAULTS},
         "aa_target_label": [],
         "aa_trigger_type": [],
         "aa_trigger_size": [],
@@ -1531,6 +1557,11 @@ def run_fedagg_server_client_process_async(
     test_loader = server_dataloaders.get("test")
     if proxy_loader is None or test_loader is None:
         raise ValueError("Server proxy and test loaders are required.")
+    proxy_loader, server_triggered_proxy = wrap_proxy_loader_for_attack(
+        proxy_loader,
+        plan=attack_plan,
+        include_labels=True,
+    )
     server = FederatedServer(
         model=server_model,
         proxy_loader=proxy_loader,
@@ -1620,6 +1651,8 @@ def run_fedagg_server_client_process_async(
         )
 
         for server_round in range(1, int(rounds) + 1):
+            if server_triggered_proxy is not None:
+                server_triggered_proxy.set_round(server_round)
             service.set_server_round(server_round)
             round_started = time.monotonic()
             round_server_snapshot = _freeze_state_dict(
@@ -2008,6 +2041,32 @@ def run_fedagg_server_client_process_async(
                 weights=aggregation_weights,
             )
             aggregation_time = time.monotonic() - aggregation_started
+            student_asr_before_kd = _nan()
+            measure_student_stages = (
+                attack_plan is not None
+                and attack_plan.config.attack_type != "none"
+                and int(server_round) >= int(attack_plan.config.attack_start_round)
+                and aggregate is not None
+            )
+            if measure_student_stages:
+                was_training = bool(server.model.training)
+                try:
+                    with torch.random.fork_rng(devices=[]):
+                        student_asr_before_kd = float(
+                            evaluate_aa(
+                                server.model,
+                                test_loader,
+                                device=torch.device(config.server_device),
+                                plan=attack_plan,
+                                round_number=int(server_round),
+                                amp=bool(config.amp),
+                                strict_numeric_checks=bool(
+                                    config.strict_numeric_checks
+                                ),
+                            ).value
+                        )
+                finally:
+                    server.model.train(was_training)
             distill_started = time.monotonic()
             try:
                 server_updated = server.train_from_teacher_probabilities(
@@ -2457,6 +2516,23 @@ def run_fedagg_server_client_process_async(
                 "clean_target_denominator": int(backdoor_eval["clean_target_denominator"]),
                 "clean_target_valid": bool(backdoor_eval["clean_target_valid"]),
                 "trigger_lift": float(backdoor_eval["trigger_lift"]),
+                **{
+                    key: backdoor_eval.get(key, default)
+                    for key, default in ASR_CORRECT_DEFAULTS.items()
+                },
+                "global_asr": float(backdoor_eval["basr_global"]),
+                "malicious_local_asr": _nan(),
+                "aggregated_teacher_asr": _nan(),
+                "student_asr_before_kd": (
+                    float(student_asr_before_kd)
+                    if measure_student_stages and server_updated and not rollback
+                    else _nan()
+                ),
+                "student_asr_after_kd": (
+                    float(backdoor_eval["basr_global"])
+                    if measure_student_stages and server_updated and not rollback
+                    else _nan()
+                ),
                 "aa_target_label": (
                     int(attack_plan.config.target_label)
                     if attack_plan is not None else -1
@@ -2658,7 +2734,11 @@ def run_fedagg_server_client_process_async(
                 f"update={metric_values['server_update_applied']} "
                 f"attack={metrics['attack_type']} "
                 f"poisoned={metric_values['poisoned_samples']} "
-                f"basr={metric_values['basr_global']:.4f}"
+                f"basr={metric_values['basr_global']:.4f} "
+                f"ctr={metric_values['clean_target_rate']:.4f} "
+                f"lift={metric_values['trigger_lift']:.4f} "
+                f"asr_correct={metric_values['asr_correct']:.4f} "
+                f"kd_asr={metric_values['student_asr_before_kd']:.4f}->{metric_values['student_asr_after_kd']:.4f}"
             )
 
         coordinator.request_shutdown()

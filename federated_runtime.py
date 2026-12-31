@@ -12,11 +12,16 @@ import torch
 import torch.nn as nn
 
 from attacks import (
+    ASR_CORRECT_DEFAULTS,
+    STAGE_ASR_DEFAULTS,
     AttackPlan,
     BackdoorBatchPoisoner,
+    evaluate_aa,
     evaluate_ta,
     evaluate_backdoor_suite,
+    evaluate_teacher_stage_asrs,
     split_defense_diagnostics,
+    wrap_proxy_loader_for_attack,
 )
 from checkpointing import restore_checkpoint, capture_rng_state, restore_rng_state
 from trainer import TrainingPolicy
@@ -679,6 +684,9 @@ def run_fedagg_server_client(
 
     client_loaders = dataloaders.get("client")
     proxy_loader = dataloaders.get("proxy")
+    # Role-batch experiments provide an input-only client proxy view. Keep
+    # legacy callers (which have no separate view) compatible.
+    client_proxy_loader = dataloaders.get("client_proxy", proxy_loader)
     test_loader = dataloaders.get("test")
     if not isinstance(client_loaders, list) or not client_loaders:
         raise ValueError(
@@ -727,6 +735,11 @@ def run_fedagg_server_client(
             zip(client_models, client_loaders)
         )
     ]
+    proxy_loader, server_triggered_proxy = wrap_proxy_loader_for_attack(
+        proxy_loader,
+        plan=attack_plan,
+        include_labels=True,
+    )
     server = FederatedServer(
         model=server_model,
         proxy_loader=proxy_loader,
@@ -734,6 +747,12 @@ def run_fedagg_server_client(
         amp=bool(amp),
         strict_numeric_checks=bool(strict_numeric_checks),
         training_policy=training_policy,
+    )
+    client_proxy_loader, client_triggered_proxy = wrap_proxy_loader_for_attack(
+        client_proxy_loader,
+        plan=attack_plan,
+        include_labels=False,
+        proxy_labels=server._proxy_labels.tolist(),
     )
     egf_controller = None
     if str(aggregation_rule).lower() == 'egf':
@@ -928,6 +947,8 @@ def run_fedagg_server_client(
         "clean_target_denominator": [],
         "clean_target_valid": [],
         "trigger_lift": [],
+        **{key: [] for key in ASR_CORRECT_DEFAULTS},
+        **{key: [] for key in STAGE_ASR_DEFAULTS},
         "diagnostic_student_target_probability_before": [],
         "diagnostic_teacher_target_probability_before_purification": [],
         "diagnostic_teacher_target_probability_after_purification": [],
@@ -978,11 +999,19 @@ def run_fedagg_server_client(
             if len(training_state["clients"]) != len(clients):
                 raise ValueError("Training-state client count mismatch")
             for client, state in zip(clients, training_state["clients"]):
-                client.restore_training_state(state, proxy_loader)
+                client.restore_training_state(state, client_proxy_loader)
         saved_metrics = resume_payload.get("metrics_state")
         if not isinstance(saved_metrics, dict):
             raise ValueError("Checkpoint metrics_state is required for resume.")
         metrics.update(saved_metrics)
+        completed_rounds = len(metrics.get("rounds", []))
+        for key, default in ASR_CORRECT_DEFAULTS.items():
+            if key not in metrics:
+                fallback = "not_recorded" if key.endswith("_invalid_reason") else default
+                metrics[key] = [fallback] * completed_rounds
+        for key, default in STAGE_ASR_DEFAULTS.items():
+            if key not in metrics:
+                metrics[key] = [default] * completed_rounds
         if egf_controller is not None:
             if not isinstance(saved_metrics.get('egf_state'), dict):
                 raise ValueError('EG+F resume requires checkpointed EG+F weights')
@@ -999,6 +1028,10 @@ def run_fedagg_server_client(
     distill_lr = max(float(learning_rate) * 0.2, 1e-4)
     for round_idx in range(start_round_index, int(rounds)):
         round_number = int(round_idx + 1)
+        if server_triggered_proxy is not None:
+            server_triggered_proxy.set_round(round_number)
+        if client_triggered_proxy is not None:
+            client_triggered_proxy.set_round(round_number)
         round_start = time.perf_counter()
         egf_start_state = egf_controller.state_dict() if egf_controller is not None else None
         round_server_state = _freeze_state_dict(server.model.state_dict())
@@ -1076,7 +1109,7 @@ def run_fedagg_server_client(
         for client in clients:
             packets.append(
                 client.upload_proxy_logits(
-                    proxy_loader,
+                    client_proxy_loader,
                     query_id=query_id,
                 source_round=round_number if training_policy else None,
                 )
@@ -1287,6 +1320,52 @@ def run_fedagg_server_client(
                     :, int(attack_plan.config.target_label)
                 ].mean().item()
             )
+        stage_asr_values = dict(STAGE_ASR_DEFAULTS)
+        measure_stage_asrs = (
+            attack_plan is not None
+            and attack_plan.config.attack_type != "none"
+            and int(round_number) >= int(attack_plan.config.attack_start_round)
+            and aggregated_probabilities is not None
+        )
+        if measure_stage_asrs:
+            stage_eval_start = time.perf_counter()
+            teacher_stage = evaluate_teacher_stage_asrs(
+                clients,
+                test_loader,
+                device=device_obj,
+                plan=attack_plan,
+                round_number=round_number,
+                admitted_client_ids=aggregation_ids,
+                temperature=float(distill_temperature),
+                aggregation_rule=str(aggregation_rule),
+                trim_fraction=float(aggregation_trim_fraction),
+                weights=aggregation_weights,
+                amp=bool(amp),
+                strict_numeric_checks=bool(strict_numeric_checks),
+            )
+            stage_asr_values["malicious_local_asr"] = float(
+                teacher_stage["malicious_local_asr"]
+            )
+            stage_asr_values["aggregated_teacher_asr"] = float(
+                teacher_stage["aggregated_teacher_asr"]
+            )
+            was_training = bool(server.model.training)
+            try:
+                with torch.random.fork_rng(devices=[]):
+                    stage_asr_values["student_asr_before_kd"] = float(
+                        evaluate_aa(
+                            server.model,
+                            test_loader,
+                            device=device_obj,
+                            plan=attack_plan,
+                            round_number=round_number,
+                            amp=bool(amp),
+                            strict_numeric_checks=bool(strict_numeric_checks),
+                        ).value
+                    )
+            finally:
+                server.model.train(was_training)
+            distill_start += time.perf_counter() - stage_eval_start
         try:
             server_updated = server.train_from_teacher_probabilities(
                 aggregated_probabilities,
@@ -1305,7 +1384,7 @@ def run_fedagg_server_client(
                 server.restore_training_state(round_training_state)
                 for client, model_state, state in zip(clients, round_client_states, round_client_training):
                     _restore_model(client.model, model_state, device_obj)
-                    client.restore_training_state(state, proxy_loader)
+                    client.restore_training_state(state, client_proxy_loader)
                 if round_admission_state is not None:
                     admission_controller.restore_state(round_admission_state)
                 if round_defense_state is not None:
@@ -1322,7 +1401,7 @@ def run_fedagg_server_client(
             broadcast_bytes = int(broadcast.payload_bytes) * len(clients)
             for client in clients:
                 client.distill_from_server(
-                    proxy_loader,
+                    client_proxy_loader,
                     broadcast,
                     learning_rate=distill_lr,
                     temperature=float(distill_temperature),
@@ -1374,14 +1453,14 @@ def run_fedagg_server_client(
             if rollback:
                 server.restore_training_state(round_training_state)
                 for client, state in zip(clients, round_client_training):
-                    client.restore_training_state(state, proxy_loader)
+                    client.restore_training_state(state, client_proxy_loader)
                 restore_rng_state(round_training_rng)
                 server_updated = False
             diagnostic = server.commit_publication(update_valid=bool(server_updated and not rollback),
                 current_round=round_number, query_id=query_id, enable_reverse=enable_client_distillation)
             for client in clients:
                 client.cache_server_teacher(server.published_packet, server.publication_weight,
-                                            proxy_loader, float(distill_temperature))
+                                            client_proxy_loader, float(distill_temperature))
             broadcast_bytes = (server.published_packet.payload_bytes * len(clients) if server.published_packet else 0)
             reverse_distillations = sum(int(client.last_numeric_stats.get("client_kd_optimizer_step_count", 0) > 0)
                                        for client in clients) if not rollback else 0
@@ -1444,7 +1523,7 @@ def run_fedagg_server_client(
                 )
             diagnostics_by_client = {
                 int(client.client_id): client.compute_backdoor_diagnostics(
-                    proxy_loader,
+                    client_proxy_loader,
                     plan=attack_plan,
                     dataset_name=str(backdoor_diagnostics_dataset),
                     experiment_seed=int(attack_plan.seed),
@@ -1755,6 +1834,26 @@ def run_fedagg_server_client(
         for key in ("clean_target_numerator", "clean_target_denominator"):
             metrics[key].append(int(backdoor_eval[key]))
         metrics["clean_target_valid"].append(bool(backdoor_eval["clean_target_valid"]))
+        for key, default in ASR_CORRECT_DEFAULTS.items():
+            metrics[key].append(backdoor_eval.get(key, default))
+        metrics["global_asr"].append(float(backdoor_eval["basr_global"]))
+        metrics["malicious_local_asr"].append(
+            float(stage_asr_values["malicious_local_asr"])
+        )
+        metrics["aggregated_teacher_asr"].append(
+            float(stage_asr_values["aggregated_teacher_asr"])
+        )
+        stage_kd_valid = measure_stage_asrs and server_updated and not rollback
+        metrics["student_asr_before_kd"].append(
+            float(stage_asr_values["student_asr_before_kd"])
+            if stage_kd_valid
+            else float("nan")
+        )
+        metrics["student_asr_after_kd"].append(
+            float(backdoor_eval["basr_global"])
+            if stage_kd_valid
+            else float("nan")
+        )
         for key in (
             "diagnostic_student_target_probability_before",
             "diagnostic_teacher_target_probability_before_purification",
@@ -1801,7 +1900,13 @@ def run_fedagg_server_client(
             f"niabd={defense_time:.2f}s distill={distill_time:.2f}s "
             f"attack={metrics['attack_type']} "
             f"poisoned={metrics['poisoned_samples'][-1]} "
-            f"basr={metrics['basr_global'][-1]:.4f}"
+            f"basr={metrics['basr_global'][-1]:.4f} "
+            f"ctr={metrics['clean_target_rate'][-1]:.4f} "
+            f"lift={metrics['trigger_lift'][-1]:.4f} "
+            f"asr_correct={metrics['asr_correct'][-1]:.4f} "
+            f"mal_local_asr={metrics['malicious_local_asr'][-1]:.4f} "
+            f"agg_teacher_asr={metrics['aggregated_teacher_asr'][-1]:.4f} "
+            f"kd_asr={metrics['student_asr_before_kd'][-1]:.4f}->{metrics['student_asr_after_kd'][-1]:.4f}"
             f"{' rollback=1' if rollback else ''}"
         )
 

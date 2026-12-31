@@ -575,6 +575,8 @@ class NeuroInspiredAdaptiveBackdoorDefense:
 
         count = int(stacked.shape[0])
         empty = torch.zeros(count, dtype=torch.bool)
+        if not 1 <= int(required) <= count:
+            return empty
         if student is None or student.shape != stacked.shape[1:]:
             return empty
 

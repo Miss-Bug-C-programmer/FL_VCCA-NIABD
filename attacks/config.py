@@ -29,6 +29,7 @@ class AttackConfig:
     blend_alpha: float = 0.20
     dynamic_period: int = 10
     dba_parts: int = 4
+    proxy_poison_ratio: float = 0.0
 
     def __post_init__(self) -> None:
         attack = str(self.attack_type).lower()
@@ -76,6 +77,8 @@ class AttackConfig:
             raise ValueError(
                 "The formal DBA construction uses exactly four local triggers."
             )
+        if not 0.0 <= float(self.proxy_poison_ratio) <= 1.0:
+            raise ValueError("proxy_poison_ratio must be in [0, 1].")
 
     def active(self, round_number: int) -> bool:
         """Return whether the attack schedule is active in a source round."""
@@ -94,4 +97,7 @@ class AttackConfig:
         )
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        payload = asdict(self)
+        if float(self.proxy_poison_ratio) == 0.0:
+            payload.pop("proxy_poison_ratio", None)
+        return payload

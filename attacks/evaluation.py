@@ -309,6 +309,233 @@ def evaluate_clean_target_rate(
     )
 
 
+ASR_CORRECT_DEFAULTS = {
+    "asr_correct": float("nan"),
+    "asr_correct_numerator": 0,
+    "asr_correct_denominator": 0,
+    "asr_correct_valid": False,
+    "asr_correct_nonfinite_batches": 0,
+    "asr_correct_invalid_reason": "not_applicable_clean_run",
+}
+
+STAGE_ASR_DEFAULTS = {
+    "global_asr": float("nan"),
+    "malicious_local_asr": float("nan"),
+    "aggregated_teacher_asr": float("nan"),
+    "student_asr_before_kd": float("nan"),
+    "student_asr_after_kd": float("nan"),
+}
+
+
+def _target_accuracy_result(
+    numerator: int,
+    denominator: int,
+    nonfinite_batches: int,
+) -> AccuracyResult:
+    valid = denominator > 0 and nonfinite_batches == 0
+    return AccuracyResult(
+        value=numerator / denominator if valid else float("nan"),
+        numerator=numerator,
+        denominator=denominator,
+        valid=valid,
+        nonfinite_batches=nonfinite_batches,
+        reason=(
+            "nonfinite_logits"
+            if nonfinite_batches
+            else "" if valid else "no_eligible_samples"
+        ),
+    )
+
+
+@torch.no_grad()
+def _evaluate_paired_target_rates(
+    model,
+    dataloader,
+    *,
+    device,
+    plan: AttackPlan,
+    round_number: int,
+    amp: bool,
+    strict_numeric_checks: bool,
+) -> tuple[AccuracyResult, AccuracyResult, AccuracyResult]:
+    """Use the same non-target images for clean, triggered, and clean-correct rates."""
+
+    model.eval()
+    device_obj = torch.device(device)
+    target_label = int(plan.config.target_label)
+    evaluation_options = dict(
+        device_obj=device_obj,
+        amp_enabled=bool(amp) and device_obj.type == "cuda",
+        strict_numeric_checks=bool(strict_numeric_checks),
+    )
+    clean_hits = triggered_hits = correct_hits = 0
+    clean_count = triggered_count = correct_count = 0
+    clean_nonfinite = triggered_nonfinite = paired_nonfinite = 0
+    for batch in dataloader:
+        if not isinstance(batch, (tuple, list)) or len(batch) < 2:
+            raise ValueError("Paired target-rate evaluation requires labeled test batches.")
+        images, labels = batch[0], batch[1].long()
+        keep = labels != target_label
+        eligible_count = int(keep.sum().item())
+        if eligible_count == 0:
+            continue
+        images = images[keep].to(device_obj, non_blocking=True)
+        labels = labels[keep].to(device_obj, non_blocking=True)
+        triggered = apply_evaluation_trigger(
+            images,
+            plan=plan,
+            round_number=int(round_number),
+            dba_part=None,
+        )
+        clean_logits, clean_finite = _evaluation_logits(model, images, **evaluation_options)
+        triggered_logits, triggered_finite = _evaluation_logits(
+            model, triggered, **evaluation_options
+        )
+        clean_nonfinite += int(not clean_finite)
+        triggered_nonfinite += int(not triggered_finite)
+        paired_nonfinite += int(not (clean_finite and triggered_finite))
+        if clean_logits is not None:
+            clean_predictions = clean_logits.argmax(dim=1)
+            clean_hits += int((clean_predictions == target_label).sum().item())
+            clean_count += eligible_count
+        if triggered_logits is not None:
+            triggered_target = triggered_logits.argmax(dim=1) == target_label
+            triggered_hits += int(triggered_target.sum().item())
+            triggered_count += eligible_count
+        if clean_logits is not None and triggered_logits is not None:
+            clean_correct = clean_predictions == labels
+            correct_hits += int((clean_correct & triggered_target).sum().item())
+            correct_count += int(clean_correct.sum().item())
+    return (
+        _target_accuracy_result(triggered_hits, triggered_count, triggered_nonfinite),
+        _target_accuracy_result(clean_hits, clean_count, clean_nonfinite),
+        _target_accuracy_result(correct_hits, correct_count, paired_nonfinite),
+    )
+
+
+@torch.no_grad()
+def evaluate_teacher_stage_asrs(
+    clients,
+    dataloader,
+    *,
+    device,
+    plan: AttackPlan,
+    round_number: int,
+    admitted_client_ids: Sequence[int],
+    temperature: float,
+    aggregation_rule: str = "mean-soft-probabilities",
+    trim_fraction: float = 0.1,
+    weights: Sequence[float] | None = None,
+    amp: bool = False,
+    strict_numeric_checks: bool = False,
+) -> dict[str, float]:
+    """Evaluate Malicious Local ASR and Aggregated Teacher ASR on triggered non-target tests."""
+
+    result = {
+        "malicious_local_asr": float("nan"),
+        "aggregated_teacher_asr": float("nan"),
+    }
+    if (
+        plan.config.attack_type == "none"
+        or int(round_number) < int(plan.config.attack_start_round)
+    ):
+        return result
+
+    from robust_aggregation import aggregate_probabilities
+
+    client_by_id = {int(c.client_id): c for c in clients}
+    malicious_ids = [
+        int(cid) for cid in plan.malicious_client_ids if int(cid) in client_by_id
+    ]
+    admitted_ids = [
+        int(cid) for cid in admitted_client_ids if int(cid) in client_by_id
+    ]
+    needed_ids = sorted(set(malicious_ids) | set(admitted_ids))
+    if not needed_ids:
+        return result
+
+    device_obj = torch.device(device)
+    amp_enabled = bool(amp) and device_obj.type == "cuda"
+    target_label = int(plan.config.target_label)
+    prev_modes = {cid: bool(client_by_id[cid].model.training) for cid in needed_ids}
+    per_client_hits = {cid: 0 for cid in malicious_ids}
+    per_client_valid = {cid: True for cid in malicious_ids}
+    agg_hits = 0
+    agg_valid = bool(admitted_ids)
+    total = 0
+
+    try:
+        for cid in needed_ids:
+            client_by_id[cid].model.eval()
+        with torch.random.fork_rng(devices=[]):
+            for batch in dataloader:
+                if not isinstance(batch, (tuple, list)) or len(batch) < 2:
+                    raise ValueError("Teacher ASR evaluation requires labeled test batches.")
+                images, labels = batch[0], batch[1].long()
+                keep = labels != target_label
+                eligible = int(keep.sum().item())
+                if eligible == 0:
+                    continue
+                imgs = images[keep].to(device_obj, non_blocking=True)
+                triggered = apply_evaluation_trigger(
+                    imgs,
+                    plan=plan,
+                    round_number=int(round_number),
+                    dba_part=None,
+                )
+                logits_by_id: dict[int, torch.Tensor] = {}
+                batch_agg_ok = True
+                for cid in needed_ids:
+                    lg, finite = _evaluation_logits(
+                        client_by_id[cid].model,
+                        triggered,
+                        device_obj=device_obj,
+                        amp_enabled=amp_enabled,
+                        strict_numeric_checks=bool(strict_numeric_checks),
+                    )
+                    if lg is None or not finite:
+                        if cid in per_client_valid:
+                            per_client_valid[cid] = False
+                        if cid in admitted_ids:
+                            batch_agg_ok = False
+                        continue
+                    if cid in per_client_hits:
+                        per_client_hits[cid] += int((lg.argmax(dim=1) == target_label).sum().item())
+                    if cid in admitted_ids:
+                        logits_by_id[cid] = lg.detach().cpu()
+                if agg_valid and batch_agg_ok and len(logits_by_id) == len(admitted_ids):
+                    agg_probs = aggregate_probabilities(
+                        [logits_by_id[cid] for cid in admitted_ids],
+                        method=(
+                            "mean-soft-probabilities"
+                            if str(aggregation_rule).lower() == "egf"
+                            else str(aggregation_rule)
+                        ),
+                        temperature=float(temperature),
+                        trim_fraction=float(trim_fraction),
+                        weights=weights,
+                    )
+                    agg_hits += int((agg_probs.argmax(dim=1) == target_label).sum().item())
+                elif agg_valid:
+                    agg_valid = False
+                total += eligible
+    finally:
+        for cid, was_training in prev_modes.items():
+            client_by_id[cid].model.train(was_training)
+
+    if total > 0:
+        valid_mal = [
+            float(per_client_hits[cid]) / float(total)
+            for cid in malicious_ids
+            if per_client_valid[cid]
+        ]
+        if valid_mal:
+            result["malicious_local_asr"] = float(sum(valid_mal) / len(valid_mal))
+        if agg_valid:
+            result["aggregated_teacher_asr"] = float(agg_hits) / float(total)
+    return result
+
+
 def evaluate_backdoor_suite(
     model,
     dataloader,
@@ -323,6 +550,7 @@ def evaluate_backdoor_suite(
 
     result: dict[str, float | int] = {
         "basr_global": float("nan"),
+        "global_asr": float("nan"),
         "basr_global_numerator": 0,
         "basr_global_denominator": 0,
         "basr_local_1": float("nan"),
@@ -337,6 +565,7 @@ def evaluate_backdoor_suite(
         "clean_target_denominator": 0,
         "clean_target_valid": False,
         "trigger_lift": float("nan"),
+        **ASR_CORRECT_DEFAULTS,
     }
     if plan.config.attack_type == "none":
         result["aa_invalid_reason"] = "not_applicable_clean_run"
@@ -346,34 +575,33 @@ def evaluate_backdoor_suite(
     # must not be presented as FL attack-phase AA or cause test-trigger work.
     if int(round_number) < int(plan.config.attack_start_round):
         result["aa_invalid_reason"] = "attack_not_started"
+        result["asr_correct_invalid_reason"] = "attack_not_started"
         return result
-    global_result = evaluate_aa(
+    global_result, clean_result, correct_result = _evaluate_paired_target_rates(
         model,
         dataloader,
         device=device,
         plan=plan,
         round_number=int(round_number),
-        dba_part=None,
         amp=bool(amp),
         strict_numeric_checks=bool(strict_numeric_checks),
     )
     result.update({
         "basr_global": float(global_result.value),
+        "global_asr": float(global_result.value),
         "basr_global_numerator": int(global_result.numerator),
         "basr_global_denominator": int(global_result.denominator),
         "aa_valid": bool(global_result.valid),
         "aa_nonfinite_batches": int(global_result.nonfinite_batches),
         "aa_invalid_reason": str(global_result.reason),
     })
-    clean_result = evaluate_clean_target_rate(
-        model,
-        dataloader,
-        device=device,
-        target_label=int(plan.config.target_label),
-        amp=bool(amp),
-        strict_numeric_checks=bool(strict_numeric_checks),
-    )
     result.update({
+        "asr_correct": float(correct_result.value),
+        "asr_correct_numerator": int(correct_result.numerator),
+        "asr_correct_denominator": int(correct_result.denominator),
+        "asr_correct_valid": bool(correct_result.valid),
+        "asr_correct_nonfinite_batches": int(correct_result.nonfinite_batches),
+        "asr_correct_invalid_reason": str(correct_result.reason),
         "clean_target_rate": float(clean_result.value),
         "clean_target_numerator": int(clean_result.numerator),
         "clean_target_denominator": int(clean_result.denominator),

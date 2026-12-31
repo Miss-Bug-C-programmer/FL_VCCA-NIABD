@@ -17,6 +17,7 @@ import pandas as pd
 import torch
 
 from attacks import AttackConfig, AttackPlan
+from attacks import ASR_CORRECT_DEFAULTS, STAGE_ASR_DEFAULTS
 from egf import EGF_ALGORITHM_VERSION
 from checkpointing import (
     build_checkpoint_payload,
@@ -28,6 +29,7 @@ from data_utils import (
     build_server_dataloaders_from_plan,
     cleanup_dataloaders,
     get_dataloaders,
+    resolve_role_batches,
 )
 from device_utils import (
     default_main_device,
@@ -1099,6 +1101,19 @@ def _round_rows(
         opt_record = opt_records[round_idx] if round_idx < len(opt_records) else {}
         for key in OPT_ROUND_FIELDS:
             row[key] = opt_record.get(key, np.nan)
+        for key, default in ASR_CORRECT_DEFAULTS.items():
+            fallback = "not_recorded" if key.endswith("_invalid_reason") else default
+            row[key] = _metric(metrics, key, round_idx, fallback)
+        row["global_asr"] = float(
+            _metric(metrics, "global_asr", round_idx, row["aa"])
+        )
+        for key in (
+            "malicious_local_asr",
+            "aggregated_teacher_asr",
+            "student_asr_before_kd",
+            "student_asr_after_kd",
+        ):
+            row[key] = float(_metric(metrics, key, round_idx, np.nan))
         row["evaluation_metric_policy_version"] = EVALUATION_METRIC_POLICY_VERSION
         yield mask_invalid_accuracy_record(row)
 
@@ -1272,6 +1287,18 @@ def _summary_row(
         ) else np.nan,
         "final_basr_global": last.get("basr_global", np.nan),
         "final_aa": last.get("aa", last.get("basr_global", np.nan)),
+        "final_global_asr": last.get("global_asr", last.get("aa", last.get("basr_global", np.nan))),
+        "final_clean_target_rate": last.get("clean_target_rate", np.nan),
+        "final_trigger_lift": last.get("trigger_lift", np.nan),
+        "final_malicious_local_asr": last.get("malicious_local_asr", np.nan),
+        "final_aggregated_teacher_asr": last.get("aggregated_teacher_asr", np.nan),
+        "final_student_asr_before_kd": last.get("student_asr_before_kd", np.nan),
+        "final_student_asr_after_kd": last.get("student_asr_after_kd", np.nan),
+        **{
+            f"final_{key}": last[key]
+            for key in ASR_CORRECT_DEFAULTS
+            if key in last
+        },
         "final_basr_local_1": last.get("basr_local_1", np.nan),
         "final_basr_local_2": last.get("basr_local_2", np.nan),
         "final_basr_local_3": last.get("basr_local_3", np.nan),
@@ -1951,7 +1978,11 @@ def run_experiment(
     resume_from_checkpoint: str = "",
     student_snapshot_rounds: List[int] | None = None,
     training_policy: TrainingPolicy | None = None,
+    client_batch_size: int | None = None,
+    server_batch_size: int | None = None,
+    server_eval_batch_size: int | None = None,
 ) -> None:
+    role_batches = resolve_role_batches(batch_size, client_batch_size, server_batch_size, server_eval_batch_size)
     _validate_method_aggregation_compatibility(
         enable_vcaa=bool(enable_vcaa),
         aggregation_rule=str(aggregation_rule),
@@ -2033,6 +2064,13 @@ def run_experiment(
         "dataset": str(dataset_name),
         "runtime": str(runtime),
         "rounds": int(rounds),
+        "batch_size": int(batch_size),
+        "client_batch_size": role_batches[0],
+        "client_proxy_batch_size": role_batches[0],
+        "server_batch_size": role_batches[1],
+        "server_eval_batch_size": role_batches[2],
+        "proxy_dataset_size": int(proxy_dataset_size),
+        "local_epochs": int(epochs),
         "seeds": [int(value) for value in seeds],
         "num_clients_list": [int(value) for value in num_clients_list],
         "partition_schemes": [str(value) for value in partition_schemes],
@@ -2203,6 +2241,9 @@ def run_experiment(
                         dataset_name=dataset_name,
                         num_clients=int(num_clients),
                         batch_size=int(batch_size),
+                        client_batch_size=client_batch_size,
+                        server_batch_size=server_batch_size,
+                        server_eval_batch_size=server_eval_batch_size,
                         seed=int(seed),
                         partition_scheme=str(partition_scheme),
                         label_skew_classes=int(label_skew_classes),
@@ -2237,6 +2278,9 @@ def run_experiment(
                         dataset_name=dataset_name,
                         num_clients=int(num_clients),
                         batch_size=int(batch_size),
+                        client_batch_size=client_batch_size,
+                        server_batch_size=server_batch_size,
+                        server_eval_batch_size=server_eval_batch_size,
                         seed=int(seed),
                         partition_scheme=str(partition_scheme),
                         label_skew_classes=int(label_skew_classes),
@@ -2692,7 +2736,10 @@ def main() -> None:
     )
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--batch-size", type=int, default=64, help="Legacy shared batch-size fallback.")
+    parser.add_argument("--client-batch-size", type=int, default=None, help="Private and input-only proxy batches at all clients.")
+    parser.add_argument("--server-batch-size", type=int, default=None, help="Labeled proxy distillation and server proxy forward batch.")
+    parser.add_argument("--server-eval-batch-size", type=int, default=None, help="Server validation/test batch; inherits server-batch-size.")
     parser.add_argument("--num-clients-list", default="6")
     parser.add_argument("--seeds", default="0")
     parser.add_argument(
@@ -2835,6 +2882,16 @@ def main() -> None:
         ),
     )
     parser.add_argument("--poison-ratio", type=float, default=0.2)
+    parser.add_argument(
+        "--proxy-poison-ratio",
+        type=float,
+        default=None,
+        help=(
+            "Fraction of non-target public proxy queries stamped with the active "
+            "attack trigger (labels stay clean). Defaults to 0.20 for attacked "
+            "runs with poison_ratio > 0, and 0.0 for clean or triggered-no-poison."
+        ),
+    )
     parser.add_argument(
         "--malicious-local-epoch-multiplier",
         type=int,
@@ -3185,6 +3242,17 @@ def main() -> None:
         requested_start_round=int(args.attack_start_round),
         requested_end_round=int(args.attack_end_round),
     )
+    resolved_proxy_poison_ratio = (
+        0.0
+        if str(args.attack).lower() == "none"
+        or str(args.attack_condition).lower() != "attacked"
+        or float(args.poison_ratio) <= 0.0
+        else (
+            0.20
+            if args.proxy_poison_ratio is None
+            else float(args.proxy_poison_ratio)
+        )
+    )
     attack_config = AttackConfig(
         attack_type=args.attack,
         target_label=args.target_label,
@@ -3201,6 +3269,7 @@ def main() -> None:
         trigger_value=args.trigger_value,
         blend_alpha=args.blend_alpha,
         dynamic_period=args.dynamic_period,
+        proxy_poison_ratio=resolved_proxy_poison_ratio,
     )
     if int(attack_config.target_label) >= int(dataset_spec(args.dataset_name).num_classes):
         raise ValueError(
@@ -3381,6 +3450,9 @@ def main() -> None:
         rounds=args.rounds,
         epochs=args.epochs,
         batch_size=args.batch_size,
+        client_batch_size=args.client_batch_size,
+        server_batch_size=args.server_batch_size,
+        server_eval_batch_size=args.server_eval_batch_size,
         device=str(device),
         seeds=_parse_int_list(args.seeds),
         num_clients_list=_parse_int_list(args.num_clients_list),

@@ -118,6 +118,10 @@ class FederatedDataPlan:
     transform_identity: str
     proxy_version: str
     private_dataset_size: Optional[int] = None
+    # batch_size is the edge/private and edge/proxy batch. Optional fields
+    # preserve the original constructor and same-batch default.
+    server_batch_size: Optional[int] = None
+    server_eval_batch_size: Optional[int] = None
 
     @property
     def num_clients(self) -> int:
@@ -605,6 +609,18 @@ def _proxy_version(
     return hashlib.sha256(canonical).hexdigest()
 
 
+def resolve_role_batches(batch_size: int, client_batch_size: Optional[int] = None,
+                         server_batch_size: Optional[int] = None,
+                         server_eval_batch_size: Optional[int] = None) -> Tuple[int, int, int]:
+    """Resolve positive batch sizes; legacy batch_size remains the fallback."""
+    c = batch_size if client_batch_size is None else client_batch_size
+    s = batch_size if server_batch_size is None else server_batch_size
+    e = s if server_eval_batch_size is None else server_eval_batch_size
+    if any(type(v) is not int or v < 1 for v in (batch_size, c, s, e)):
+        raise ValueError("All role batch sizes must be positive integers.")
+    return c, s, e
+
+
 def build_federated_data_plan(
     *,
     dataset_path: str,
@@ -620,9 +636,14 @@ def build_federated_data_plan(
     proxy_ratio: float,
     proxy_dataset_size: Optional[int],
     private_dataset_size: Optional[int] = None,
+    client_batch_size: Optional[int] = None,
+    server_batch_size: Optional[int] = None,
+    server_eval_batch_size: Optional[int] = None,
 ) -> FederatedDataPlan:
     """Partition once in the parent and return a spawn-serializable plan."""
 
+    client_batch, server_batch, eval_batch = resolve_role_batches(
+        batch_size, client_batch_size, server_batch_size, server_eval_batch_size)
     if int(num_clients) <= 0:
         raise ValueError("num_clients must be positive.")
     trainset, _ = _load_dataset_pair(dataset_path, dataset_name)
@@ -659,7 +680,9 @@ def build_federated_data_plan(
         label_skew_classes=int(label_skew_classes),
         quantity_skew_alpha=float(quantity_skew_alpha),
         dirichlet_alpha=float(dirichlet_alpha),
-        batch_size=int(batch_size),
+        batch_size=client_batch,
+        server_batch_size=server_batch,
+        server_eval_batch_size=eval_batch,
         transform_identity=transform_identity,
         proxy_version=_proxy_version(
             dataset_name=dataset_name,
@@ -693,22 +716,25 @@ def build_server_dataloaders_from_plan(
         if plan.validation_indices
         else None
     )
+    _, server_batch, eval_batch = resolve_role_batches(
+        plan.batch_size, None, plan.server_batch_size, plan.server_eval_batch_size)
     kwargs = _loader_kwargs(
-        batch_size=int(plan.batch_size),
+        batch_size=server_batch,
         shuffle=False,
         num_workers=int(num_workers),
         pin_memory=bool(pin_memory),
         persistent_workers=False,
         loader_mp_context=loader_mp_context,
     )
+    eval_kwargs = dict(kwargs, batch_size=eval_batch)
     return {
         "proxy": DataLoader(proxy_subset, **kwargs),
         "val": (
-            DataLoader(validation_subset, **kwargs)
+            DataLoader(validation_subset, **eval_kwargs)
             if validation_subset is not None
             else None
         ),
-        "test": DataLoader(testset, **kwargs),
+        "test": DataLoader(testset, **eval_kwargs),
         "proxy_version": plan.proxy_version,
     }
 
@@ -781,7 +807,13 @@ def get_dataloaders(
     persistent_workers: bool = False,
     loader_mp_context: Optional[str] = None,
     auxiliary_num_workers: int = 0,
+    client_batch_size: Optional[int] = None,
+    server_batch_size: Optional[int] = None,
+    server_eval_batch_size: Optional[int] = None,
 ):
+    client_batch, server_batch, eval_batch = resolve_role_batches(
+        batch_size, client_batch_size, server_batch_size, server_eval_batch_size)
+    explicit_roles = any(v is not None for v in (client_batch_size, server_batch_size, server_eval_batch_size))
     dataset_name = dataset_name.lower()
     trainset, testset = _load_dataset_pair(dataset_path, dataset_name)
 
@@ -819,7 +851,7 @@ def get_dataloaders(
         client_loaders.append(DataLoader(
             part,
             **_loader_kwargs(
-                batch_size=batch_size,
+                batch_size=client_batch,
                 shuffle=True,
                 generator=gen,
                 num_workers=num_workers,
@@ -846,7 +878,7 @@ def get_dataloaders(
     proxy_loader = DataLoader(
         proxy_subset,
         **_loader_kwargs(
-            batch_size=batch_size,
+            batch_size=server_batch,
             shuffle=False,
             generator=None,
             num_workers=aux_workers,
@@ -858,7 +890,7 @@ def get_dataloaders(
     val_loader = DataLoader(
         val_subset,
         **_loader_kwargs(
-            batch_size=batch_size,
+            batch_size=eval_batch,
             shuffle=False,
             generator=None,
             num_workers=aux_workers,
@@ -870,7 +902,7 @@ def get_dataloaders(
     test_loader = DataLoader(
         testset,
         **_loader_kwargs(
-            batch_size=batch_size,
+            batch_size=eval_batch,
             shuffle=False,
             generator=None,
             num_workers=aux_workers,
@@ -880,7 +912,17 @@ def get_dataloaders(
         )
     )
 
+    # Sync shares the same canonical input order as the server. In role-batch
+    # mode the client never consumes the labeled server loader.
+    client_proxy_loader = DataLoader(
+        ProxyInputDataset(trainset, proxy_idx),
+        **_loader_kwargs(batch_size=client_batch, shuffle=False,
+                         num_workers=aux_workers, pin_memory=pin_memory,
+                         persistent_workers=False, loader_mp_context=loader_mp_context),
+    ) if explicit_roles else None
+
     return {
+        **({'client_proxy': client_proxy_loader} if explicit_roles else {}),
         'client': client_loaders,
         'proxy': proxy_loader,
         'val': val_loader,
@@ -894,6 +936,9 @@ def get_dataloaders(
             'test': len(testset),
         },
         'loader_config': {
+            'client_batch_size': client_batch,
+            'server_batch_size': server_batch,
+            'server_eval_batch_size': eval_batch,
             'client_num_workers': int(max(0, num_workers)),
             'auxiliary_num_workers': aux_workers,
             'pin_memory': bool(pin_memory),
