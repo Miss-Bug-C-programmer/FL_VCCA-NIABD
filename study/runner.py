@@ -10,7 +10,7 @@ from .design import ALIASES, CELLS, SYNC, command, dependencies, folder, inputs,
 
 # Only R1 is executable here. The original Edge release can identify completed
 # runs: the only change to the training source fixes a path that used to abort.
-PIN = "05d534edf813badacc0729cb7c7c6c004d0d394a14da3d9be39e4ae1d30d0af0"
+PIN = "af2ad3d546042204a2921a09b2a909c89379eb4b25c64994d1d90faa98983fd9"
 ORIGINAL_EDGE = "12bab2ebad413b2de2a44ad3a3e20eb6c48a68871b829dba971d3b342a81bdd5"
 
 def read(p: Path) -> dict:
