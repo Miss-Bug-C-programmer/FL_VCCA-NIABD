@@ -1,0 +1,2 @@
+id,block,chapter_grid,dataset,cell,runtime,server,clients,attack,seed,method,runner_method,aggregation,rounds,server_epochs,client_epochs,client_batch,client_proxy_batch,server_batch,server_eval_batch,shared_proxy,server_steps_if_full,dirichlet_alpha,planned_attack_rounds,attack_source,paired_inputs,command
+E5/none/2/F,pilot-sync,0,cifar10,E5,sync,resnet18_v2,10 x resnet18_v2_w025 + 10 x mobilenet_v2_w050,none,2,F,vcaa-niabd,mean-soft-probabilities,8,3,1,32,32,64,128,500,24,0.5,0,,,bash run_study.sh --stage pilot-sync

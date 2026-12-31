@@ -1,0 +1,317 @@
+--- a/data_utils.py
++++ b/data_utils.py
+@@ -118,6 +118,10 @@
+     transform_identity: str
+     proxy_version: str
+     private_dataset_size: Optional[int] = None
++    # batch_size is the edge/private and edge/proxy batch. Optional fields
++    # preserve the original constructor and same-batch default.
++    server_batch_size: Optional[int] = None
++    server_eval_batch_size: Optional[int] = None
+ 
+     @property
+     def num_clients(self) -> int:
+@@ -605,6 +609,18 @@
+     return hashlib.sha256(canonical).hexdigest()
+ 
+ 
++def resolve_role_batches(batch_size: int, client_batch_size: Optional[int] = None,
++                         server_batch_size: Optional[int] = None,
++                         server_eval_batch_size: Optional[int] = None) -> Tuple[int, int, int]:
++    """Resolve positive batch sizes; legacy batch_size remains the fallback."""
++    c = batch_size if client_batch_size is None else client_batch_size
++    s = batch_size if server_batch_size is None else server_batch_size
++    e = s if server_eval_batch_size is None else server_eval_batch_size
++    if any(type(v) is not int or v < 1 for v in (batch_size, c, s, e)):
++        raise ValueError("All role batch sizes must be positive integers.")
++    return c, s, e
++
++
+ def build_federated_data_plan(
+     *,
+     dataset_path: str,
+@@ -620,9 +636,14 @@
+     proxy_ratio: float,
+     proxy_dataset_size: Optional[int],
+     private_dataset_size: Optional[int] = None,
++    client_batch_size: Optional[int] = None,
++    server_batch_size: Optional[int] = None,
++    server_eval_batch_size: Optional[int] = None,
+ ) -> FederatedDataPlan:
+     """Partition once in the parent and return a spawn-serializable plan."""
+ 
++    client_batch, server_batch, eval_batch = resolve_role_batches(
++        batch_size, client_batch_size, server_batch_size, server_eval_batch_size)
+     if int(num_clients) <= 0:
+         raise ValueError("num_clients must be positive.")
+     trainset, _ = _load_dataset_pair(dataset_path, dataset_name)
+@@ -659,7 +680,9 @@
+         label_skew_classes=int(label_skew_classes),
+         quantity_skew_alpha=float(quantity_skew_alpha),
+         dirichlet_alpha=float(dirichlet_alpha),
+-        batch_size=int(batch_size),
++        batch_size=client_batch,
++        server_batch_size=server_batch,
++        server_eval_batch_size=eval_batch,
+         transform_identity=transform_identity,
+         proxy_version=_proxy_version(
+             dataset_name=dataset_name,
+@@ -693,22 +716,25 @@
+         if plan.validation_indices
+         else None
+     )
++    _, server_batch, eval_batch = resolve_role_batches(
++        plan.batch_size, None, plan.server_batch_size, plan.server_eval_batch_size)
+     kwargs = _loader_kwargs(
+-        batch_size=int(plan.batch_size),
++        batch_size=server_batch,
+         shuffle=False,
+         num_workers=int(num_workers),
+         pin_memory=bool(pin_memory),
+         persistent_workers=False,
+         loader_mp_context=loader_mp_context,
+     )
++    eval_kwargs = dict(kwargs, batch_size=eval_batch)
+     return {
+         "proxy": DataLoader(proxy_subset, **kwargs),
+         "val": (
+-            DataLoader(validation_subset, **kwargs)
++            DataLoader(validation_subset, **eval_kwargs)
+             if validation_subset is not None
+             else None
+         ),
+-        "test": DataLoader(testset, **kwargs),
++        "test": DataLoader(testset, **eval_kwargs),
+         "proxy_version": plan.proxy_version,
+     }
+ 
+@@ -781,7 +807,13 @@
+     persistent_workers: bool = False,
+     loader_mp_context: Optional[str] = None,
+     auxiliary_num_workers: int = 0,
++    client_batch_size: Optional[int] = None,
++    server_batch_size: Optional[int] = None,
++    server_eval_batch_size: Optional[int] = None,
+ ):
++    client_batch, server_batch, eval_batch = resolve_role_batches(
++        batch_size, client_batch_size, server_batch_size, server_eval_batch_size)
++    explicit_roles = any(v is not None for v in (client_batch_size, server_batch_size, server_eval_batch_size))
+     dataset_name = dataset_name.lower()
+     trainset, testset = _load_dataset_pair(dataset_path, dataset_name)
+ 
+@@ -819,7 +851,7 @@
+         client_loaders.append(DataLoader(
+             part,
+             **_loader_kwargs(
+-                batch_size=batch_size,
++                batch_size=client_batch,
+                 shuffle=True,
+                 generator=gen,
+                 num_workers=num_workers,
+@@ -846,7 +878,7 @@
+     proxy_loader = DataLoader(
+         proxy_subset,
+         **_loader_kwargs(
+-            batch_size=batch_size,
++            batch_size=server_batch,
+             shuffle=False,
+             generator=None,
+             num_workers=aux_workers,
+@@ -858,7 +890,7 @@
+     val_loader = DataLoader(
+         val_subset,
+         **_loader_kwargs(
+-            batch_size=batch_size,
++            batch_size=eval_batch,
+             shuffle=False,
+             generator=None,
+             num_workers=aux_workers,
+@@ -870,7 +902,7 @@
+     test_loader = DataLoader(
+         testset,
+         **_loader_kwargs(
+-            batch_size=batch_size,
++            batch_size=eval_batch,
+             shuffle=False,
+             generator=None,
+             num_workers=aux_workers,
+@@ -880,7 +912,17 @@
+         )
+     )
+ 
++    # Sync shares the same canonical input order as the server. In role-batch
++    # mode the client never consumes the labeled server loader.
++    client_proxy_loader = DataLoader(
++        ProxyInputDataset(trainset, proxy_idx),
++        **_loader_kwargs(batch_size=client_batch, shuffle=False,
++                         num_workers=aux_workers, pin_memory=pin_memory,
++                         persistent_workers=False, loader_mp_context=loader_mp_context),
++    ) if explicit_roles else None
++
+     return {
++        **({'client_proxy': client_proxy_loader} if explicit_roles else {}),
+         'client': client_loaders,
+         'proxy': proxy_loader,
+         'val': val_loader,
+@@ -894,6 +936,9 @@
+             'test': len(testset),
+         },
+         'loader_config': {
++            'client_batch_size': client_batch,
++            'server_batch_size': server_batch,
++            'server_eval_batch_size': eval_batch,
+             'client_num_workers': int(max(0, num_workers)),
+             'auxiliary_num_workers': aux_workers,
+             'pin_memory': bool(pin_memory),
+--- a/experiment_runner.py
++++ b/experiment_runner.py
+@@ -28,6 +28,7 @@
+     build_server_dataloaders_from_plan,
+     cleanup_dataloaders,
+     get_dataloaders,
++    resolve_role_batches,
+ )
+ from device_utils import (
+     default_main_device,
+@@ -1951,7 +1952,11 @@
+     resume_from_checkpoint: str = "",
+     student_snapshot_rounds: List[int] | None = None,
+     training_policy: TrainingPolicy | None = None,
++    client_batch_size: int | None = None,
++    server_batch_size: int | None = None,
++    server_eval_batch_size: int | None = None,
+ ) -> None:
++    role_batches = resolve_role_batches(batch_size, client_batch_size, server_batch_size, server_eval_batch_size)
+     _validate_method_aggregation_compatibility(
+         enable_vcaa=bool(enable_vcaa),
+         aggregation_rule=str(aggregation_rule),
+@@ -2033,6 +2038,13 @@
+         "dataset": str(dataset_name),
+         "runtime": str(runtime),
+         "rounds": int(rounds),
++        "batch_size": int(batch_size),
++        "client_batch_size": role_batches[0],
++        "client_proxy_batch_size": role_batches[0],
++        "server_batch_size": role_batches[1],
++        "server_eval_batch_size": role_batches[2],
++        "proxy_dataset_size": int(proxy_dataset_size),
++        "local_epochs": int(epochs),
+         "seeds": [int(value) for value in seeds],
+         "num_clients_list": [int(value) for value in num_clients_list],
+         "partition_schemes": [str(value) for value in partition_schemes],
+@@ -2203,6 +2215,9 @@
+                         dataset_name=dataset_name,
+                         num_clients=int(num_clients),
+                         batch_size=int(batch_size),
++                        client_batch_size=client_batch_size,
++                        server_batch_size=server_batch_size,
++                        server_eval_batch_size=server_eval_batch_size,
+                         seed=int(seed),
+                         partition_scheme=str(partition_scheme),
+                         label_skew_classes=int(label_skew_classes),
+@@ -2237,6 +2252,9 @@
+                         dataset_name=dataset_name,
+                         num_clients=int(num_clients),
+                         batch_size=int(batch_size),
++                        client_batch_size=client_batch_size,
++                        server_batch_size=server_batch_size,
++                        server_eval_batch_size=server_eval_batch_size,
+                         seed=int(seed),
+                         partition_scheme=str(partition_scheme),
+                         label_skew_classes=int(label_skew_classes),
+@@ -2692,7 +2710,10 @@
+     )
+     parser.add_argument("--rounds", type=int, default=5)
+     parser.add_argument("--epochs", type=int, default=1)
+-    parser.add_argument("--batch-size", type=int, default=64)
++    parser.add_argument("--batch-size", type=int, default=64, help="Legacy shared batch-size fallback.")
++    parser.add_argument("--client-batch-size", type=int, default=None, help="Private and input-only proxy batches at all clients.")
++    parser.add_argument("--server-batch-size", type=int, default=None, help="Labeled proxy distillation and server proxy forward batch.")
++    parser.add_argument("--server-eval-batch-size", type=int, default=None, help="Server validation/test batch; inherits server-batch-size.")
+     parser.add_argument("--num-clients-list", default="6")
+     parser.add_argument("--seeds", default="0")
+     parser.add_argument(
+@@ -3381,6 +3402,9 @@
+         rounds=args.rounds,
+         epochs=args.epochs,
+         batch_size=args.batch_size,
++        client_batch_size=args.client_batch_size,
++        server_batch_size=args.server_batch_size,
++        server_eval_batch_size=args.server_eval_batch_size,
+         device=str(device),
+         seeds=_parse_int_list(args.seeds),
+         num_clients_list=_parse_int_list(args.num_clients_list),
+--- a/federated_runtime.py
++++ b/federated_runtime.py
+@@ -679,6 +679,9 @@
+ 
+     client_loaders = dataloaders.get("client")
+     proxy_loader = dataloaders.get("proxy")
++    # Role-batch experiments provide an input-only client proxy view. Keep
++    # legacy callers (which have no separate view) compatible.
++    client_proxy_loader = dataloaders.get("client_proxy", proxy_loader)
+     test_loader = dataloaders.get("test")
+     if not isinstance(client_loaders, list) or not client_loaders:
+         raise ValueError(
+@@ -978,7 +981,7 @@
+             if len(training_state["clients"]) != len(clients):
+                 raise ValueError("Training-state client count mismatch")
+             for client, state in zip(clients, training_state["clients"]):
+-                client.restore_training_state(state, proxy_loader)
++                client.restore_training_state(state, client_proxy_loader)
+         saved_metrics = resume_payload.get("metrics_state")
+         if not isinstance(saved_metrics, dict):
+             raise ValueError("Checkpoint metrics_state is required for resume.")
+@@ -1076,7 +1079,7 @@
+         for client in clients:
+             packets.append(
+                 client.upload_proxy_logits(
+-                    proxy_loader,
++                    client_proxy_loader,
+                     query_id=query_id,
+                 source_round=round_number if training_policy else None,
+                 )
+@@ -1305,7 +1308,7 @@
+                 server.restore_training_state(round_training_state)
+                 for client, model_state, state in zip(clients, round_client_states, round_client_training):
+                     _restore_model(client.model, model_state, device_obj)
+-                    client.restore_training_state(state, proxy_loader)
++                    client.restore_training_state(state, client_proxy_loader)
+                 if round_admission_state is not None:
+                     admission_controller.restore_state(round_admission_state)
+                 if round_defense_state is not None:
+@@ -1322,7 +1325,7 @@
+             broadcast_bytes = int(broadcast.payload_bytes) * len(clients)
+             for client in clients:
+                 client.distill_from_server(
+-                    proxy_loader,
++                    client_proxy_loader,
+                     broadcast,
+                     learning_rate=distill_lr,
+                     temperature=float(distill_temperature),
+@@ -1374,14 +1377,14 @@
+             if rollback:
+                 server.restore_training_state(round_training_state)
+                 for client, state in zip(clients, round_client_training):
+-                    client.restore_training_state(state, proxy_loader)
++                    client.restore_training_state(state, client_proxy_loader)
+                 restore_rng_state(round_training_rng)
+                 server_updated = False
+             diagnostic = server.commit_publication(update_valid=bool(server_updated and not rollback),
+                 current_round=round_number, query_id=query_id, enable_reverse=enable_client_distillation)
+             for client in clients:
+                 client.cache_server_teacher(server.published_packet, server.publication_weight,
+-                                            proxy_loader, float(distill_temperature))
++                                            client_proxy_loader, float(distill_temperature))
+             broadcast_bytes = (server.published_packet.payload_bytes * len(clients) if server.published_packet else 0)
+             reverse_distillations = sum(int(client.last_numeric_stats.get("client_kd_optimizer_step_count", 0) > 0)
+                                        for client in clients) if not rollback else 0
+@@ -1444,7 +1447,7 @@
+                 )
+             diagnostics_by_client = {
+                 int(client.client_id): client.compute_backdoor_diagnostics(
+-                    proxy_loader,
++                    client_proxy_loader,
+                     plan=attack_plan,
+                     dataset_name=str(backdoor_diagnostics_dataset),
+                     experiment_seed=int(attack_plan.seed),

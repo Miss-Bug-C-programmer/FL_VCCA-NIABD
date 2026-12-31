@@ -1,0 +1,9 @@
+dataset,architecture,parameters,fp32_weights_mib,fp32_params_grad_momentum_mib,conv_linear_macs_per_image,input_shape,output_shape
+cifar10,resnet18_v2,11172170,42.6184,127.8553,555422720,3x32x32,"(1, 10)"
+cifar10,resnet18_v2_w025,701018,2.6742,8.0225,35046656,3x32x32,"(1, 10)"
+cifar10,mobilenet_v2,2236682,8.5323,25.5968,24461312,3x32x32,"(1, 10)"
+cifar10,mobilenet_v2_w050,700490,2.6722,8.0165,7837440,3x32x32,"(1, 10)"
+mnist,resnet18_v2,11171018,42.6141,127.8422,455800832,1x28x28,"(1, 10)"
+mnist,resnet18_v2_w025,700730,2.6731,8.0192,28573184,1x28x28,"(1, 10)"
+mnist,mobilenet_v2,2236106,8.5301,25.5902,21750608,1x28x28,"(1, 10)"
+mnist,mobilenet_v2_w050,700202,2.6711,8.0132,6773088,1x28x28,"(1, 10)"

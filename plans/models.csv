@@ -1,0 +1,9 @@
+﻿dataset,model,parameters,trainable,batch2_shape,train_last_singleton
+mnist,resnet18_v2,11171018,11171018,"(2, 10)",OK
+mnist,mobilenet_v2,2236106,2236106,"(2, 10)",OK
+mnist,resnet18_v2_w025,700730,700730,"(2, 10)",OK
+mnist,mobilenet_v2_w050,700202,700202,"(2, 10)",OK
+cifar10,resnet18_v2,11172170,11172170,"(2, 10)",OK
+cifar10,mobilenet_v2,2236682,2236682,"(2, 10)",OK
+cifar10,resnet18_v2_w025,701018,701018,"(2, 10)",OK
+cifar10,mobilenet_v2_w050,700490,700490,"(2, 10)",OK
